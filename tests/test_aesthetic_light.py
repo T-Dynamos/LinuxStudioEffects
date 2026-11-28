@@ -176,9 +176,25 @@ class AestheticLightUnitTests(unittest.TestCase):
         finally:
             graph.teardown()
 
-    def test_gpu_backend_rejected_for_aesthetic_light(self) -> None:
-        with self.assertRaises(DeviceUnavailableError):
-            create_effect("aesthetic_light", device="gpu")
+    def test_gpu_backend_for_aesthetic_light(self) -> None:
+        from linux_studio_effects.video.backend import is_device_available
+
+        if not is_device_available("gpu"):
+            with self.assertRaises(DeviceUnavailableError):
+                create_effect("aesthetic_light", device="gpu")
+            return
+
+        cfg = get_video_depth_config("small", input_size=196)
+        weights = create_synthetic_weights(cfg)
+        rgb = np.random.RandomState(7).randint(0, 255, (120, 160, 3), dtype=np.uint8)
+        gpu_fx = create_effect("aesthetic_light", device="gpu", quality="fast", weights=weights, use_real_weights=False, async_depth=False)
+        try:
+            gpu_fx.setup(160, 120, 30.0)
+            out_gpu = gpu_fx.process(rgb, FrameContext(1, 0.0, 160, 120, 30.0))
+            self.assertEqual(out_gpu.shape, rgb.shape)
+            self.assertEqual(out_gpu.dtype, np.uint8)
+        finally:
+            gpu_fx.teardown()
 
 
 class AestheticLightNpuTests(unittest.TestCase):

@@ -252,11 +252,11 @@ class EffectsUnitTests(unittest.TestCase):
         from linux_studio_effects.video import available_effect_backends
         catalog = available_effect_backends()
         self.assertNotIn("video_depth", catalog)
-        self.assertEqual(catalog["portrait_blur"], ("cpu", "npu"))
-        self.assertEqual(catalog["background_segmentation"], ("cpu", "npu"))
-        self.assertEqual(catalog["automatic_framing"], ("cpu", "npu"))
-        self.assertEqual(catalog["portrait_light"], ("cpu", "npu"))
-        self.assertEqual(catalog["aesthetic_light"], ("cpu", "npu"))
+        self.assertEqual(catalog["portrait_blur"], ("cpu", "gpu", "npu"))
+        self.assertEqual(catalog["background_segmentation"], ("cpu", "gpu", "npu"))
+        self.assertEqual(catalog["automatic_framing"], ("cpu", "gpu", "npu"))
+        self.assertEqual(catalog["portrait_light"], ("cpu", "gpu", "npu"))
+        self.assertEqual(catalog["aesthetic_light"], ("cpu", "gpu", "npu"))
         self.assertEqual(catalog["greyscale"], ("npu",))
         self.assertEqual(catalog["mirror"], ("cpu", "npu"))
 

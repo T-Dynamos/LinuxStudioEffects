@@ -37,15 +37,26 @@ class ModnetModel:
         self.backend = backend.lower().strip()
         if self.backend not in ("cpu", "npu", "gpu"):
             raise ValueError(f"Unsupported backend {backend!r}; expected 'cpu', 'npu', or 'gpu'")
+
+        self._npu_mm: Any = None
+        self._ncnn_gpu: Any = None
+        self._wt_cache: dict[int, np.ndarray] = {}
+        self._w3x3_cache: dict[int, tuple[np.ndarray, np.ndarray]] = {}
         if self.backend == "gpu":
             from ...effects.base import DeviceUnavailableError
 
-            raise DeviceUnavailableError("MODNet GPU backend requires PyTorch CUDA/XPU (not active on this host)")
+            try:
+                import ncnn
+                from .ncnn_gpu import NcnnModnetRunner
 
-        self._npu_mm: Any = None
-        self._wt_cache: dict[int, np.ndarray] = {}
-        self._w3x3_cache: dict[int, tuple[np.ndarray, np.ndarray]] = {}
-        if self.backend == "npu":
+                if ncnn.get_gpu_count() <= 0:
+                    raise DeviceUnavailableError("MODNet GPU backend requires ncnn with a Vulkan GPU")
+                self._ncnn_gpu = NcnnModnetRunner(config, weights)
+            except DeviceUnavailableError:
+                raise
+            except Exception as exc:
+                raise DeviceUnavailableError("MODNet GPU backend requires ncnn with a Vulkan GPU") from exc
+        elif self.backend == "npu":
             from ..video_depth_anything.npu_ops import NpuMatMulExecutor
 
             self._npu_mm = NpuMatMulExecutor(use_bf16_out=True)
@@ -175,6 +186,17 @@ class ModnetModel:
         """Run MODNet inference and return the soft alpha matte in [0, 1]."""
         t0 = time.perf_counter()
         img = self.preprocess(rgb)
+        if self._ncnn_gpu is not None:
+            infer_fn = getattr(self._ncnn_gpu, "infer_nchw", None) or getattr(self._ncnn_gpu, "infer")
+            alpha = infer_fn(img)
+            t_end = time.perf_counter()
+            total_ms = (t_end - t0) * 1000.0
+            return SegmentationResult(
+                alpha=np.ascontiguousarray(alpha, dtype=np.float32),
+                total_ms=total_ms,
+                backbone_ms=total_ms,
+                decoder_ms=0.0,
+            )
         _, _, th, tw = img.shape
         w = self.weights
 
@@ -244,5 +266,8 @@ class ModnetModel:
         if self._npu_mm is not None:
             self._npu_mm.close()
             self._npu_mm = None
+        if self._ncnn_gpu is not None:
+            self._ncnn_gpu.close()
+            self._ncnn_gpu = None
         self._wt_cache.clear()
         self._w3x3_cache.clear()

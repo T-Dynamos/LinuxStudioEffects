@@ -214,15 +214,21 @@ class TuiTests(unittest.TestCase):
 
         async def _drive() -> tuple[StudioEffectsApp, str]:
             app = StudioEffectsApp(args)
-            async with app.run_test(size=(120, 40)) as pilot:
+            async with app.run_test(size=(140, 48)) as pilot:
                 await pilot.pause(0.35)
                 await pilot.press("m")
                 await pilot.click("#src_right")
                 await pilot.click("#col_golden")
+                app.query_one("#blur_inc").scroll_visible(animate=False)
                 await pilot.click("#blur_inc")
                 await pilot.click("#qual_fast")
+                app.query_one("#msize_256").scroll_visible(animate=False)
                 await pilot.click("#msize_256")
+                app.query_one("#res_1280x720").scroll_visible(animate=False)
                 await pilot.click("#res_1280x720")
+                app.query_one("#light_ball_toggle").scroll_visible(animate=False)
+                await pilot.click("#light_ball_toggle")
+                await pilot.click("#lpos_right")
                 await pilot.pause(0.35)
                 banner = str(app.query_one("#stats_banner").render())
             return app, banner
@@ -234,6 +240,8 @@ class TuiTests(unittest.TestCase):
         self.assertEqual(app._quality, "fast")
         self.assertEqual(app._model_size, 256)
         self.assertEqual(app._in_size, (1280, 720))
+        self.assertTrue(app._show_light_ball)
+        self.assertGreater(app._light_pos[0], 1.15)
         self.assertAlmostEqual(app._blur_strength, 0.7, places=2)
         self.assertIsNotNone(app._controller)
         self.assertIn("video_lag=", banner_txt)
@@ -264,7 +272,7 @@ class TuiTests(unittest.TestCase):
 
             async def _drive() -> tuple[StudioEffectsApp, str]:
                 app = StudioEffectsApp(args)
-                async with app.run_test(size=(120, 40)) as pilot:
+                async with app.run_test(size=(140, 48)) as pilot:
                     await pilot.pause(1.2)
                     banner = str(app.query_one("#stats_banner").render())
                 return app, banner

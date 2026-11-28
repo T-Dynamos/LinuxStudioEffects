@@ -163,8 +163,15 @@ class PortraitLightUnitTests(unittest.TestCase):
                 self.assertEqual(out.dtype, np.uint8, msg=fmt)
                 self.assertIsNotNone(eff.last_light_map, msg=fmt)
 
-                eff.set_params(visualize_light=True)
-                vis = eff.process(frame, FrameContext(2, 0.033, 160, 120, 30.0, pixel_format=fmt))
+                eff.set_params(visualize_light=False, show_light_ball=True, light_pos=(0.25, 0.25, 1.0))
+                ball_left = eff.process(frame, FrameContext(3, 0.066, 160, 120, 30.0, pixel_format=fmt))
+                self.assertEqual(ball_left.shape, shape, msg=fmt)
+                eff.set_params(light_pos=(0.75, 0.75, 1.0))
+                ball_right = eff.process(frame, FrameContext(4, 0.1, 160, 120, 30.0, pixel_format=fmt))
+                self.assertFalse(np.array_equal(ball_left, ball_right), msg=fmt)
+
+                eff.set_params(show_light_ball=False, visualize_light=True)
+                vis = eff.process(frame, FrameContext(5, 0.133, 160, 120, 30.0, pixel_format=fmt))
                 self.assertEqual(vis.shape, shape, msg=fmt)
                 if fmt in ("RGB3", "BGR3"):
                     np.testing.assert_array_equal(vis[:, :, 0], vis[:, :, 1])

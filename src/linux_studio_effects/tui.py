@@ -390,6 +390,8 @@ class StudioEffectsApp(App[None]):
         self._effect_name: str = args.effect
         self._device: str = args.device
         self._quality: str = args.quality
+        self._in_size: tuple[int, int] = (int(args.in_size[0]), int(args.in_size[1]))
+        self._model_size: int | None = getattr(args, "input_size", None)
         self._mirror: bool = bool(args.mirror)
         self._light_source: str = getattr(args, "light_source", "left")
         self._color_preset: str = getattr(args, "light_color_preset", "warm_white")
@@ -400,6 +402,7 @@ class StudioEffectsApp(App[None]):
         self._max_zoom: float = float(getattr(args, "max_zoom", 2.0))
 
         self._stop_event = threading.Event()
+        self._stream_restart_event = threading.Event()
         self._pipeline: VideoPipeline | None = None
         self._controller: LiveControllerEffect | None = None
         self._last_pipe_stats: PipelineStats | None = None
@@ -427,6 +430,20 @@ class StudioEffectsApp(App[None]):
                     yield Static("Mirror: ")
                     yield Switch(value=self._mirror, id="mirror_switch")
             with VerticalScroll(id="controls_panel"):
+                yield Static("Model Size & Input Resolution", classes="section_title")
+                with Horizontal(classes="btn_row"):
+                    yield Button("model:auto", id="msize_auto", variant="primary" if self._model_size is None else "default")
+                    ms_choices: list[int] = [160, 256, 384, 512]
+                    if self._model_size is not None and self._model_size not in ms_choices:
+                        ms_choices.append(self._model_size)
+                    for sz in ms_choices:
+                        yield Button(f"{sz}px", id=f"msize_{sz}", variant="primary" if self._model_size == sz else "default")
+                with Horizontal(classes="btn_row"):
+                    res_choices: list[tuple[int, int]] = [(1920, 1080), (1280, 720), (640, 480)]
+                    if self._in_size not in res_choices:
+                        res_choices.insert(0, self._in_size)
+                    for rw, rh in res_choices:
+                        yield Button(f"{rw}x{rh}", id=f"res_{rw}x{rh}", variant="primary" if (rw, rh) == self._in_size else "default")
                 yield Static("Aesthetic / Portrait Light", classes="section_title")
                 with Horizontal(classes="btn_row"):
                     for src in _LIGHT_SOURCES:
@@ -452,8 +469,10 @@ class StudioEffectsApp(App[None]):
         yield Footer()
 
     def _params_summary(self) -> str:
+        ms_txt = f"{self._model_size}px" if self._model_size is not None else "preset"
         return (
-            f"Active: [bold]{self._effect_name}[/] ({self._device}, {self._quality}, mirror={self._mirror}) | "
+            f"Active: [bold]{self._effect_name}[/] ({self._device}, {self._quality}, model={ms_txt}, "
+            f"in={self._in_size[0]}x{self._in_size[1]}, mirror={self._mirror}) | "
             f"light={self._color_preset}@{self._light_source} int={self._intensity:.2f} | "
             f"blur={self._blur_strength:.2f} dof={self._dof_range:.2f} | bg={self._bg_mode} zoom<={self._max_zoom:.2f}"
         )
@@ -470,7 +489,7 @@ class StudioEffectsApp(App[None]):
             opts.update(
                 quality=self._quality,
                 variant=getattr(self.args, "variant", None),
-                input_size=getattr(self.args, "input_size", None),
+                input_size=self._model_size,
                 use_real_weights=use_real,
                 local_files_only=self.args.local_only,
                 async_depth=use_async,
@@ -490,6 +509,8 @@ class StudioEffectsApp(App[None]):
                 use_real_weights=use_real,
                 local_files_only=self.args.local_only,
             )
+            if self._model_size is not None:
+                opts["max_size"] = self._model_size
             if eff == "background_segmentation":
                 opts.update(mode=self._bg_mode, blur_strength=self._blur_strength, async_matte=use_async)
             else:
@@ -562,7 +583,7 @@ class StudioEffectsApp(App[None]):
         self._run_offline_loop(ctrl)
 
     def _run_live_camera_loop(self, camera_info: Any, ctrl: LiveControllerEffect) -> None:
-        picked = _select_camera_mode(camera_info.modes, self.args.in_size, self.args.fps)
+        picked = _select_camera_mode(camera_info.modes, self._in_size, self.args.fps)
         if picked is None:
             self.call_from_thread(self._log, "[yellow]No raw/MJPG camera mode found; switching to offline frames.[/]")
             self._run_offline_loop(ctrl)
@@ -614,7 +635,7 @@ class StudioEffectsApp(App[None]):
                     pass
 
     def _run_offline_loop(self, ctrl: LiveControllerEffect) -> None:
-        w, h = self.args.in_size
+        w, h = self._in_size
         fmt = (self.args.pixel_format or "RGB3").upper()
         if self.args.image:
             import av
@@ -638,11 +659,11 @@ class StudioEffectsApp(App[None]):
         next_t = time.perf_counter()
         self.call_from_thread(self._log, f"[cyan]Offline stream[/] {w}x{h} {fmt} @ {fps:g} fps")
         try:
-            while not self._stop_event.is_set():
+            while not self._stop_event.is_set() and not self._stream_restart_event.is_set():
                 now = time.perf_counter()
                 if next_t > now:
                     self._stop_event.wait(min(next_t - now, 0.05))
-                    if self._stop_event.is_set():
+                    if self._stop_event.is_set() or self._stream_restart_event.is_set():
                         break
                 ctrl.process(frame, FrameContext(idx + 1, idx / fps, w, h, fps, pixel_format=fmt))
                 idx += 1
@@ -660,6 +681,26 @@ class StudioEffectsApp(App[None]):
             self._log(f"[green]Switched to[/] {new_eff.name}:{new_eff.active_device.value}")
         except Exception as exc:
             self._log(f"[red]Failed switch:[/] {exc}")
+
+    def _restart_stream(self) -> None:
+        self.query_one("#params_readout", Static).update(Text.from_markup(self._params_summary()))
+        if getattr(self.args, "no_stream", False):
+            return
+        self._stream_restart_event.set()
+        if self._pipeline is not None:
+            self._pipeline.stop()
+            self._pipeline = None
+        if self._controller is not None:
+            self._controller.teardown()
+            self._controller = None
+
+        def _relaunch() -> None:
+            if self._stop_event.is_set():
+                return
+            self._stream_restart_event.clear()
+            self._run_stream_worker()
+
+        self.set_timer(0.15, _relaunch)
 
     def on_radio_set_changed(self, event: RadioSet.Changed) -> None:
         rid = event.radio_set.id
@@ -715,6 +756,23 @@ class StudioEffectsApp(App[None]):
             self._max_zoom = round(max(1.0, min(3.0, self._max_zoom + (-0.2 if bid == "zoom_dec" else 0.2))), 2)
             if self._controller and self._effect_name == "automatic_framing":
                 self._controller.update_params(max_zoom=self._max_zoom)
+        elif bid.startswith("msize_"):
+            raw = bid.removeprefix("msize_")
+            self._model_size = None if raw == "auto" else int(raw)
+            for btn in self.query("Button"):
+                if (btn.id or "").startswith("msize_"):
+                    btn.variant = "primary" if btn.id == bid else "default"
+            self._rebuild_effect()
+            return
+        elif bid.startswith("res_"):
+            self._in_size = _parse_size(bid.removeprefix("res_"))
+            self.args.in_size = self._in_size
+            for btn in self.query("Button"):
+                if (btn.id or "").startswith("res_"):
+                    btn.variant = "primary" if btn.id == bid else "default"
+            self._log(f"[cyan]Input resolution ->[/] {self._in_size[0]}x{self._in_size[1]}")
+            self._restart_stream()
+            return
         self.query_one("#params_readout", Static).update(Text.from_markup(self._params_summary()))
 
     def action_toggle_mirror(self) -> None:

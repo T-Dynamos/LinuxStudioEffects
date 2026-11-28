@@ -45,13 +45,13 @@ class PortraitLightUnitTests(unittest.TestCase):
         gain_1 = gain_3[:, :, 0]
         got_y = light_cpu._relight_luma_u8(y, gain_1)
 
-        orig_lib = light_cpu._LIGHT_LIB
-        light_cpu._LIGHT_LIB = None
-        try:
-            ref_rgb = light_cpu._relight_rgb_u8(rgb, gain_3)
-            ref_y = light_cpu._relight_luma_u8(y, gain_1)
-        finally:
-            light_cpu._LIGHT_LIB = orig_lib
+        v_rgb = rgb.astype(np.float32) / 255.0
+        g_rgb = np.maximum(gain_3, 0.0)
+        ref_rgb = np.clip(np.round(((g_rgb * v_rgb) / (1.0 + (g_rgb - 1.0) * v_rgb)) * 255.0), 0.0, 255.0).astype(np.uint8)
+
+        v_y = y.astype(np.float32) / 255.0
+        g_y = np.maximum(gain_1, 0.0)
+        ref_y = np.clip(np.round(((g_y * v_y) / (1.0 + (g_y - 1.0) * v_y)) * 255.0), 0.0, 255.0).astype(np.uint8)
 
         self.assertEqual(got_rgb.dtype, np.uint8)
         self.assertEqual(got_y.dtype, np.uint8)

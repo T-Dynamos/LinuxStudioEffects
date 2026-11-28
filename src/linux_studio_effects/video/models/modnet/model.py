@@ -58,15 +58,16 @@ class ModnetModel:
             self._wt_cache[wid] = wt
         return wt
 
-    def _w3x3(self, cw: ConvLayerWeights) -> tuple[np.ndarray, np.ndarray]:
+    def _wkxk(self, cw: ConvLayerWeights) -> tuple[np.ndarray, np.ndarray]:
         wid = id(cw.weight_2d)
         cached = self._w3x3_cache.get(wid)
         if cached is None:
             c_out = int(cw.weight_2d.shape[0])
-            c_in = int(cw.weight_2d.shape[1] // 9)
+            k_area = cw.kh * cw.kw
+            c_in = int(cw.weight_2d.shape[1] // k_area)
             w_ck = self._wt(cw.weight_2d)
             w_kykxc = np.ascontiguousarray(
-                cw.weight_2d.reshape(c_out, c_in, 3, 3).transpose(2, 3, 1, 0).reshape(9 * c_in, c_out),
+                cw.weight_2d.reshape(c_out, c_in, cw.kh, cw.kw).transpose(2, 3, 1, 0).reshape(k_area * c_in, c_out),
                 dtype=np.float32,
             )
             cached = (w_kykxc, w_ck)
@@ -81,28 +82,46 @@ class ModnetModel:
         m = oh * ow
         flops = c_in * cw.kh * cw.kw * c_out * m * 2
 
-        if self._npu_mm is not None and 32 <= c_out <= 96 and m >= 2048:
-            # Offload compute-heavy 3x3s1p1 decoder/encoder layers in the resident narrow-N XCLBIN
-            # where 1-thread CPU im2col+GEMM is slower than NPU DMA + dispatch.
-            if cw.kh == 3 and cw.kw == 3 and cw.stride == 1 and cw.padding == 1 and c_in >= 32 and flops >= 70_000_000:
-                w_kykxc, w_ck = self._w3x3(cw)
-                use_relu = (cw.relu_mode == "relu") and (not cw.has_inorm)
-                y = self._npu_mm.conv2d_3x3_s1_p1_nchw(
-                    x,
-                    w_kykxc,
-                    w_ck,
-                    bias=cw.bias,
-                    apply_relu=use_relu,
-                )
-                if cw.has_inorm:
-                    return host_ops.ibnorm_tail_relu(
-                        y,
-                        eps=self.config.norm_eps,
-                        apply_relu=(cw.relu_mode == "relu"),
+        y: np.ndarray | None = None
+        if self._npu_mm is not None and c_out >= 16:
+            use_relu = (cw.relu_mode == "relu") and (not cw.has_inorm)
+            if cw.kh == 1 and cw.kw == 1 and cw.stride == 1 and cw.padding == 0:
+                if c_in >= 16 and m >= 32 and flops >= 500_000:
+                    y = self._npu_mm.conv2d_1x1_nchw(
+                        x,
+                        self._wt(cw.weight_2d),
+                        bias=cw.bias,
+                        apply_relu=use_relu,
                     )
-                if cw.relu_mode == "relu6":
-                    return np.clip(y, np.float32(0.0), np.float32(6.0))
-                return y
+            else:
+                npu_conv_fn = None
+                if cw.kh == 3 and cw.kw == 3 and cw.stride == 1 and cw.padding == 1 and m >= 256:
+                    npu_conv_fn = self._npu_mm.conv2d_3x3_s1_p1_nchw
+                elif cw.kh == 5 and cw.kw == 5 and cw.stride == 1 and cw.padding == 2 and m >= 64:
+                    npu_conv_fn = self._npu_mm.conv2d_5x5_s1_p2_nchw
+                elif cw.kh == 3 and cw.kw == 3 and cw.stride == 2 and cw.padding == 1 and m >= 512:
+                    npu_conv_fn = self._npu_mm.conv2d_3x3_s2_p1_nchw
+
+                if npu_conv_fn is not None:
+                    w_kykxc, w_ck = self._wkxk(cw)
+                    y = npu_conv_fn(
+                        x,
+                        w_kykxc,
+                        w_ck,
+                        bias=cw.bias,
+                        apply_relu=use_relu,
+                    )
+
+        if y is not None:
+            if cw.has_inorm:
+                return host_ops.ibnorm_tail_relu(
+                    y,
+                    eps=self.config.norm_eps,
+                    apply_relu=(cw.relu_mode == "relu"),
+                )
+            if cw.relu_mode == "relu6":
+                return np.clip(y, np.float32(0.0), np.float32(6.0))
+            return y
 
         if cw.has_inorm:
             y = host_ops.conv2d_nchw(

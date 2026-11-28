@@ -83,6 +83,61 @@ class NpuExecStats:
     host_copy_s: float = 0.0
 
 
+_IM2COL_STAGE_TLS = threading.local()
+
+
+def _get_im2col_stage(rows: int, cols: int) -> np.ndarray:
+    needed = rows * cols
+    buf: np.ndarray | None = getattr(_IM2COL_STAGE_TLS, "buf", None)
+    if buf is None or buf.size < needed:
+        buf = np.empty((needed,), dtype=np.uint16)
+        _IM2COL_STAGE_TLS.buf = buf
+    return buf[:needed].reshape(rows, cols)
+
+
+def _im2col_kxk_kykxc_bf16_pad(
+    x_nchw: np.ndarray,
+    dst_a_2d: np.ndarray,
+    *,
+    ksize: int,
+    stride: int,
+    padding: int,
+    zero_tail: bool = True,
+) -> None:
+    """Convert (1, C_in, H, W) float32 to bf16 once in cached RAM, then copy sequentially to NPU BO."""
+    _, c_in, h, w = x_nchw.shape
+    oh = (h + 2 * padding - ksize) // stride + 1
+    ow = (w + 2 * padding - ksize) // stride + 1
+    hw_out = oh * ow
+    k_elems = ksize * ksize * c_in
+    dst = dst_a_2d.view(np.uint16) if dst_a_2d.dtype != np.uint16 else dst_a_2d
+
+    x_c = np.ascontiguousarray(x_nchw[0], dtype=np.float32)
+    x_bf = np.empty_like(x_c, dtype=bfloat16)
+    np.copyto(x_bf, x_c, casting="unsafe")
+    x_u16 = x_bf.view(np.uint16)
+
+    if padding > 0:
+        hwc = np.zeros((h + 2 * padding, w + 2 * padding, c_in), dtype=np.uint16)
+        hwc[padding : padding + h, padding : padding + w, :] = x_u16.transpose(1, 2, 0)
+    else:
+        hwc = np.ascontiguousarray(x_u16.transpose(1, 2, 0))
+
+    stage = _get_im2col_stage(hw_out, k_elems)
+    out_5d = stage.reshape(oh, ow, ksize, ksize, c_in)
+    y_end = oh * stride
+    x_end = ow * stride
+    for ky in range(ksize):
+        ys = slice(ky, ky + y_end, stride)
+        for kx in range(ksize):
+            out_5d[:, :, ky, kx, :] = hwc[ys, kx : kx + x_end : stride, :]
+    np.copyto(dst[:hw_out, :k_elems], stage)
+    if dst.shape[1] > k_elems:
+        dst[:hw_out, k_elems:] = 0
+    if zero_tail and dst.shape[0] > hw_out:
+        dst[hw_out:, :] = 0
+
+
 def _build_matmul_design(
     max_a: int,
     max_b: int,
@@ -781,7 +836,7 @@ class NpuMatMulExecutor:
             if bias_1d.shape[0] != n:
                 raise ValueError(f"Bias length mismatch: expected {n}, got {bias_1d.shape[0]}")
 
-        is_narrow = n <= _NARROW_N_THRESHOLD
+        is_narrow = (n <= _NARROW_N_THRESHOLD) and (m > 384)
         m_align = _M_ALIGN_NARROW if is_narrow else _M_ALIGN
         n_align = _N_ALIGN_NARROW if is_narrow else _N_ALIGN
 
@@ -817,14 +872,14 @@ class NpuMatMulExecutor:
                 self._ensure_buffers()
                 t_b = self._get_b_view(k_pad, n_pad)
                 with t_b.overwrite() as dst_b_2d:
-                    if b.dtype == np.float32 and host_ops.has_avx512_host_ops():
+                    if b.dtype == np.float32:
                         host_ops.f32_to_bf16_pad(b, dst_b_2d, k, n, zero_tail=(k_pad > k))
                     else:
                         dst_b_2d.fill(0)
                         dst_b_2d[:k, :n] = b.astype(bfloat16)
         self.stats.host_copy_s += time.perf_counter() - t0_prep
 
-        use_fast_bf16 = a.dtype == np.float32 and host_ops.has_avx512_host_ops()
+        use_fast_bf16 = a.dtype == np.float32
         row = 0
         while row < m:
             rem = m - row
@@ -899,24 +954,80 @@ class NpuMatMulExecutor:
             return np.ascontiguousarray(out.T.reshape(1, n, out_nchw_hw[0], out_nchw_hw[1]), dtype=np.float32)
         return out
 
-    def conv2d_3x3_s1_p1_nchw(
+    def matmul_bo(
+        self,
+        a_bo: Any,
+        m: int,
+        k: int,
+        b: np.ndarray,
+        *,
+        m_pad: int | None = None,
+        k_pad: int | None = None,
+        out_bo: Any | None = None,
+    ) -> tuple[Any, int, int, int]:
+        """Compute (M, K) @ (K, N) directly from an NPU bfloat16 BO into an NPU bfloat16 BO (zero host copy)."""
+        if not self._use_bf16_out:
+            raise RuntimeError("matmul_bo requires output_bf16=True")
+        bk, n = b.shape
+        if bk != k:
+            raise ValueError(f"Weight inner dim {bk} != {k}")
+
+        is_narrow = (n <= _NARROW_N_THRESHOLD) and (m > 384)
+        m_align = _M_ALIGN_NARROW if is_narrow else _M_ALIGN
+        n_align = _N_ALIGN_NARROW if is_narrow else _N_ALIGN
+        mp = _align_up(m, m_align) if m_pad is None else m_pad
+        kp = _align_up(k, _TK) if k_pad is None else k_pad
+        np_ = _align_up(n, n_align)
+
+        if mp * kp > _MAX_A_ELEMS or kp * np_ > _MAX_B_ELEMS or mp * np_ > _MAX_C_ELEMS:
+            raise ValueError(f"matmul_bo dims ({mp}, {kp}, {np_}) exceed NPU scratchpad capacity")
+
+        t0 = time.perf_counter()
+        t_b = self._get_weight_tensor(b, kp, np_)
+        self.stats.host_copy_s += time.perf_counter() - t0
+
+        wait_for_npu_render_priority()
+        with NPU_DISPATCH_LOCK:
+            if is_narrow:
+                self._ensure_narrow_initialized()
+            else:
+                self._ensure_initialized()
+            insts = self._get_insts(is_narrow, mp, kp, np_)
+            a_view = a_bo.subview(0, (mp, kp)) if hasattr(a_bo, "subview") and a_bo.shape != (mp, kp) else a_bo
+            if out_bo is None:
+                c_view_t = self._get_c_view(mp, np_)
+            else:
+                c_view_t = out_bo.subview(0, (mp, np_)) if hasattr(out_bo, "subview") and out_bo.shape != (mp, np_) else out_bo
+
+            t1 = time.perf_counter()
+            self._run_kernel(is_narrow, mp, kp, np_, [a_view, t_b, c_view_t], insts)
+            self.stats.npu_wall_s += time.perf_counter() - t1
+            self.stats.dispatches += 1
+        return c_view_t, mp, np_, n
+
+    def _conv2d_nchw(
         self,
         x_nchw: np.ndarray,
         w_kykxc_cout: np.ndarray,
         w_ck_cout: np.ndarray,
         *,
+        ksize: int,
+        stride: int,
+        padding: int,
         bias: np.ndarray | None = None,
         apply_relu: bool = False,
     ) -> np.ndarray:
-        """Compute 3x3 stride=1 pad=1 Conv2d on NPU1 using (ky, kx, C_in) packed patches directly."""
+        """Compute Conv2d on NPU1 using (ky, kx, C_in) packed patches directly."""
         _, c_in, h, w = x_nchw.shape
-        m = h * w
-        k = 9 * c_in
+        oh = (h + 2 * padding - ksize) // stride + 1
+        ow = (w + 2 * padding - ksize) // stride + 1
+        m = oh * ow
+        k = ksize * ksize * c_in
         bk, n = w_kykxc_cout.shape
         if bk != k:
-            raise ValueError(f"Weight inner dim {bk} != 9*c_in={k}")
+            raise ValueError(f"Weight inner dim {bk} != {ksize}*{ksize}*c_in={k}")
 
-        is_narrow = n <= _NARROW_N_THRESHOLD
+        is_narrow = (n <= _NARROW_N_THRESHOLD) and (m > 384)
         m_align = _M_ALIGN_NARROW if is_narrow else _M_ALIGN
         n_align = _N_ALIGN_NARROW if is_narrow else _N_ALIGN
 
@@ -924,21 +1035,41 @@ class NpuMatMulExecutor:
         n_pad = _align_up(n, n_align)
         max_m_fit = min(_MAX_A_ELEMS // k_pad, _MAX_C_ELEMS // n_pad)
         max_chunk_m = (max_m_fit // m_align) * m_align
-        rows_per_chunk = max_chunk_m // w if w > 0 else 0
-        if k_pad * n_pad > _MAX_B_ELEMS or max_chunk_m < m_align or (m > max_chunk_m and rows_per_chunk < 1):
-            cols = host_ops.im2col_3x3_s1_p1(x_nchw)
+        rows_per_chunk = max_chunk_m // ow if ow > 0 else 0
+        if k_pad * n_pad > _MAX_B_ELEMS or max_chunk_m < m_align or (m > max_chunk_m and (rows_per_chunk < 1 or stride != 1)):
+            if ksize == 3 and stride == 1 and padding == 1:
+                cols = host_ops.im2col_3x3_s1_p1(x_nchw)
+                return self.matmul(
+                    cols,
+                    w_ck_cout,
+                    bias=bias,
+                    activation="relu" if apply_relu else None,
+                    cache_b=True,
+                    transpose_a=True,
+                    out_nchw_hw=(oh, ow),
+                )
+            patches_u16 = np.empty((m, k), dtype=np.uint16)
+            host_ops.im2col_kxk_kykxc_bf16_pad(
+                x_nchw,
+                patches_u16,
+                ksize=ksize,
+                stride=stride,
+                padding=padding,
+                zero_tail=False,
+            )
+            patches_f32 = (patches_u16.astype(np.uint32) << 16).view(np.float32)
             return self.matmul(
-                cols,
-                w_ck_cout,
+                patches_f32,
+                w_kykxc_cout,
                 bias=bias,
                 activation="relu" if apply_relu else None,
                 cache_b=True,
-                transpose_a=True,
-                out_nchw_hw=(h, w),
+                transpose_a=False,
+                out_nchw_hw=(oh, ow),
             )
 
         bias_1d = None if bias is None else np.ascontiguousarray(bias.reshape(-1), dtype=np.float32)
-        out = np.empty((1, n, h, w), dtype=np.float32)
+        out = np.empty((1, n, oh, ow), dtype=np.float32)
 
         t0_prep = time.perf_counter()
         t_b = self._get_weight_tensor(w_kykxc_cout, k_pad, n_pad)
@@ -958,7 +1089,21 @@ class NpuMatMulExecutor:
 
                 t0 = time.perf_counter()
                 with a_view.overwrite() as dst_a_2d:
-                    host_ops.im2col_3x3_s1_p1_kykxc_bf16_pad(x_nchw, dst_a_2d, zero_tail=(m_pad > m))
+                    if ksize == 3 and stride == 1 and padding == 1:
+                        host_ops.im2col_3x3_s1_p1_kykxc_bf16_pad(
+                            x_nchw,
+                            dst_a_2d,
+                            zero_tail=(m_pad > m),
+                        )
+                    else:
+                        _im2col_kxk_kykxc_bf16_pad(
+                            x_nchw,
+                            dst_a_2d,
+                            ksize=ksize,
+                            stride=stride,
+                            padding=padding,
+                            zero_tail=(m_pad > m),
+                        )
                 self.stats.host_copy_s += time.perf_counter() - t0
 
                 t1 = time.perf_counter()
@@ -979,17 +1124,17 @@ class NpuMatMulExecutor:
                 self.stats.host_copy_s += time.perf_counter() - t2
             return out
 
-        # Spatial row-chunking for large feature maps (e.g. 252x252): preserve exact p=1 top/bottom halo.
+        # Spatial row-chunking for large stride=1 feature maps: preserve exact top/bottom halo.
         y0 = 0
-        while y0 < h:
-            y1 = min(h, y0 + rows_per_chunk)
+        while y0 < oh:
+            y1 = min(oh, y0 + rows_per_chunk)
             strip_h = y1 - y0
-            chunk_m = strip_h * w
+            chunk_m = strip_h * ow
             m_pad = _align_up(chunk_m, m_align)
-            top_halo = 1 if y0 > 0 else 0
-            bot_halo = 1 if y1 < h else 0
+            top_halo = min(padding, y0)
+            bot_halo = min(padding, oh - y1)
             halo_h = strip_h + top_halo + bot_halo
-            halo_m = halo_h * w
+            halo_m = halo_h * ow
             x_halo = np.ascontiguousarray(x_nchw[:, :, y0 - top_halo : y1 + bot_halo, :], dtype=np.float32)
 
             wait_for_npu_render_priority()
@@ -1006,13 +1151,27 @@ class NpuMatMulExecutor:
                 with a_view.overwrite() as dst_a_2d:
                     dst_u16 = dst_a_2d.view(np.uint16)
                     if top_halo == 0 and halo_m <= m_pad:
-                        host_ops.im2col_3x3_s1_p1_kykxc_bf16_pad(x_halo, dst_u16, zero_tail=False)
+                        _im2col_kxk_kykxc_bf16_pad(
+                            x_halo,
+                            dst_u16,
+                            ksize=ksize,
+                            stride=1,
+                            padding=padding,
+                            zero_tail=False,
+                        )
                         if m_pad > chunk_m:
                             dst_u16[chunk_m:] = 0
                     else:
                         tmp_u16 = self._get_conv_strip_a_u16(halo_m, k_pad)
-                        host_ops.im2col_3x3_s1_p1_kykxc_bf16_pad(x_halo, tmp_u16, zero_tail=False)
-                        np.copyto(dst_u16[:chunk_m], tmp_u16[top_halo * w : top_halo * w + chunk_m])
+                        _im2col_kxk_kykxc_bf16_pad(
+                            x_halo,
+                            tmp_u16,
+                            ksize=ksize,
+                            stride=1,
+                            padding=padding,
+                            zero_tail=False,
+                        )
+                        np.copyto(dst_u16[:chunk_m], tmp_u16[top_halo * ow : top_halo * ow + chunk_m])
                         if m_pad > chunk_m:
                             dst_u16[chunk_m:] = 0
                 self.stats.host_copy_s += time.perf_counter() - t0
@@ -1033,12 +1192,96 @@ class NpuMatMulExecutor:
                     bias=bias_1d,
                     apply_relu=apply_relu,
                 )
-                out[0, :, y0:y1, :] = strip_out.reshape(n, strip_h, w)
+                out[0, :, y0:y1, :] = strip_out.reshape(n, strip_h, ow)
                 self.stats.host_copy_s += time.perf_counter() - t2
 
             y0 = y1
 
         return out
+
+    def conv2d_1x1_nchw(
+        self,
+        x_nchw: np.ndarray,
+        w_ck_cout: np.ndarray,
+        *,
+        bias: np.ndarray | None = None,
+        apply_relu: bool = False,
+    ) -> np.ndarray:
+        """Compute 1x1 stride=1 pad=0 Conv2d on NPU1 without im2col."""
+        _, c_in, h, w = x_nchw.shape
+        x_2d = np.ascontiguousarray(x_nchw, dtype=np.float32).reshape(c_in, h * w)
+        return self.matmul(
+            x_2d,
+            w_ck_cout,
+            bias=bias,
+            activation="relu" if apply_relu else None,
+            cache_b=True,
+            transpose_a=True,
+            out_nchw_hw=(h, w),
+        )
+
+    def conv2d_3x3_s1_p1_nchw(
+        self,
+        x_nchw: np.ndarray,
+        w_kykxc_cout: np.ndarray,
+        w_ck_cout: np.ndarray,
+        *,
+        bias: np.ndarray | None = None,
+        apply_relu: bool = False,
+    ) -> np.ndarray:
+        """Compute 3x3 stride=1 pad=1 Conv2d on NPU1 using (ky, kx, C_in) packed patches directly."""
+        return self._conv2d_nchw(
+            x_nchw,
+            w_kykxc_cout,
+            w_ck_cout,
+            ksize=3,
+            stride=1,
+            padding=1,
+            bias=bias,
+            apply_relu=apply_relu,
+        )
+
+    def conv2d_5x5_s1_p2_nchw(
+        self,
+        x_nchw: np.ndarray,
+        w_kykxc_cout: np.ndarray,
+        w_ck_cout: np.ndarray,
+        *,
+        bias: np.ndarray | None = None,
+        apply_relu: bool = False,
+    ) -> np.ndarray:
+        """Compute 5x5 stride=1 pad=2 Conv2d on NPU1 using (ky, kx, C_in) packed patches directly."""
+        return self._conv2d_nchw(
+            x_nchw,
+            w_kykxc_cout,
+            w_ck_cout,
+            ksize=5,
+            stride=1,
+            padding=2,
+            bias=bias,
+            apply_relu=apply_relu,
+        )
+
+    def conv2d_3x3_s2_p1_nchw(
+        self,
+        x_nchw: np.ndarray,
+        w_kykxc_cout: np.ndarray,
+        w_ck_cout: np.ndarray,
+        *,
+        bias: np.ndarray | None = None,
+        apply_relu: bool = False,
+    ) -> np.ndarray:
+        """Compute 3x3 stride=2 pad=1 Conv2d on NPU1 using (ky, kx, C_in) packed patches directly."""
+        return self._conv2d_nchw(
+            x_nchw,
+            w_kykxc_cout,
+            w_ck_cout,
+            ksize=3,
+            stride=2,
+            padding=1,
+            bias=bias,
+            apply_relu=apply_relu,
+        )
 
     def close(self) -> None:
         self._weight_cache.clear()

@@ -122,15 +122,36 @@ class _VdaNcnnBuilder:
         self,
         x: str,
         weight_out_in: np.ndarray,
-        bias: np.ndarray,
+        bias: np.ndarray | None,
         *,
         prefix: str = "fc",
     ) -> str:
         num_output = int(weight_out_in.shape[0])
-        self._append_tagged(weight_out_in, bias)
-        params = f"0={num_output} 1=1 2={int(weight_out_in.size)}"
+        bias_term = 1 if bias is not None else 0
+        if bias is not None:
+            self._append_tagged(weight_out_in, bias)
+        else:
+            self._append_tagged(weight_out_in)
+        params = f"0={num_output} 1={bias_term} 2={int(weight_out_in.size)}"
         out = self._next_name(prefix)
         self._layers.append(_NcnnLayer("InnerProduct", out, [x], [out], params))
+        return out
+
+    def add_group_norm(
+        self,
+        x: str,
+        weight: np.ndarray,
+        bias: np.ndarray,
+        *,
+        groups: int,
+        eps: float,
+        prefix: str = "gn",
+    ) -> str:
+        channels = int(weight.shape[0])
+        self._append_raw(weight, bias)
+        params = f"0={groups} 1={channels} 2={eps:.12e} 3=1"
+        out = self._next_name(prefix)
+        self._layers.append(_NcnnLayer("GroupNorm", out, [x], [out], params))
         return out
 
     def add_layer_norm(
@@ -162,6 +183,11 @@ class _VdaNcnnBuilder:
     def add_add(self, a: str, b: str, *, prefix: str = "add") -> str:
         out = self._next_name(prefix)
         self._layers.append(_NcnnLayer("BinaryOp", out, [a, b], [out], "0=0"))
+        return out
+
+    def add_mul(self, a: str, b: str, *, prefix: str = "mul") -> str:
+        out = self._next_name(prefix)
+        self._layers.append(_NcnnLayer("BinaryOp", out, [a, b], [out], "0=2"))
         return out
 
     def add_reshape(self, x: str, w: int, h: int = -233, c: int = -233, *, prefix: str = "rs") -> str:
@@ -288,6 +314,93 @@ class _VdaNcnnBuilder:
         return net
 
 
+class _MotionNcnnModule:
+    """Runs MotionModule GroupNorm, projections, LayerNorm, GEGLU, and residual adds on ncnn Vulkan."""
+
+    def __init__(
+        self,
+        cfg: VideoDepthConfig,
+        mw: Any,
+        h: int,
+        w: int,
+        use_fp16: bool,
+        gpu_device: int,
+    ) -> None:
+        self.h = h
+        self.w = w
+        self.d = h * w
+        self.ch = int(mw.norm_weight.shape[0])
+        self._net_pre0 = self._build_pre0(cfg, mw, use_fp16, gpu_device)
+        self._net_mid01 = self._build_mid01(cfg, mw, use_fp16, gpu_device)
+        self._net_post1 = self._build_post1(cfg, mw, use_fp16, gpu_device)
+
+    @staticmethod
+    def _q_bias(attn: Any) -> np.ndarray:
+        pe_last = attn.pe[0, -1]  # (C,)
+        return np.ascontiguousarray(pe_last @ attn.to_q_weight.T, dtype=np.float32)
+
+    @staticmethod
+    def _kv_weight(attn: Any) -> np.ndarray:
+        return np.ascontiguousarray(np.concatenate([attn.to_k_weight, attn.to_v_weight], axis=0), dtype=np.float32)
+
+    def _build_pre0(self, cfg: VideoDepthConfig, mw: Any, use_fp16: bool, gpu_device: int) -> Any:
+        b = _VdaNcnnBuilder()
+        inp = b.add_input("feat")
+        gn = b.add_group_norm(inp, mw.norm_weight, mw.norm_bias, groups=cfg.temporal_norm_groups, eps=cfg.group_norm_eps, prefix="gn")
+        tok = b.add_permute(b.add_reshape(gn, w=self.d, h=self.ch, prefix="rs0"), 1, prefix="pm0")
+        hs = b.add_linear(tok, mw.proj_in_weight, mw.proj_in_bias, prefix="pin")
+        ln0 = b.add_layer_norm(hs, mw.attn0_norm_weight, mw.attn0_norm_bias, eps=cfg.temporal_norm_eps, prefix="ln0")
+        kv0 = b.add_linear(ln0, self._kv_weight(mw.attn0), None, prefix="kv0")
+        k0, v0 = b.add_slice(kv0, [self.ch, self.ch], axis=1, num_outputs=2, prefix="sl0")
+        q0 = b.add_linear(ln0, mw.attn0.to_q_weight, self._q_bias(mw.attn0), prefix="q0")
+        b._layers.append(_NcnnLayer("Noop", "out_hs", [hs], ["hs"]))
+        b._layers.append(_NcnnLayer("Noop", "out_q0", [q0], ["q0"]))
+        b._layers.append(_NcnnLayer("Noop", "out_k0", [k0], ["k0"]))
+        b._layers.append(_NcnnLayer("Noop", "out_v0", [v0], ["v0"]))
+        return b.compile(use_fp16=use_fp16, gpu_device=gpu_device)
+
+    def _build_mid01(self, cfg: VideoDepthConfig, mw: Any, use_fp16: bool, gpu_device: int) -> Any:
+        b = _VdaNcnnBuilder()
+        hs = b.add_input("hs")
+        a0 = b.add_input("attn0")
+        hs1 = b.add_add(hs, b.add_linear(a0, mw.attn0.to_out_weight, mw.attn0.to_out_bias, prefix="out0"), prefix="res0")
+        ln1 = b.add_layer_norm(hs1, mw.attn1_norm_weight, mw.attn1_norm_bias, eps=cfg.temporal_norm_eps, prefix="ln1")
+        kv1 = b.add_linear(ln1, self._kv_weight(mw.attn1), None, prefix="kv1")
+        k1, v1 = b.add_slice(kv1, [self.ch, self.ch], axis=1, num_outputs=2, prefix="sl1")
+        q1 = b.add_linear(ln1, mw.attn1.to_q_weight, self._q_bias(mw.attn1), prefix="q1")
+        b._layers.append(_NcnnLayer("Noop", "out_hs1", [hs1], ["hs1"]))
+        b._layers.append(_NcnnLayer("Noop", "out_q1", [q1], ["q1"]))
+        b._layers.append(_NcnnLayer("Noop", "out_k1", [k1], ["k1"]))
+        b._layers.append(_NcnnLayer("Noop", "out_v1", [v1], ["v1"]))
+        return b.compile(use_fp16=use_fp16, gpu_device=gpu_device)
+
+    def _build_post1(self, cfg: VideoDepthConfig, mw: Any, use_fp16: bool, gpu_device: int) -> Any:
+        b = _VdaNcnnBuilder()
+        res = b.add_input("residual")
+        hs1 = b.add_input("hs1")
+        a1 = b.add_input("attn1")
+        hs2 = b.add_add(hs1, b.add_linear(a1, mw.attn1.to_out_weight, mw.attn1.to_out_bias, prefix="out1"), prefix="res1")
+        ff_in = b.add_layer_norm(hs2, mw.ff_norm_weight, mw.ff_norm_bias, eps=cfg.temporal_norm_eps, prefix="ln_ff")
+        ff_proj = b.add_linear(ff_in, mw.ff_proj_weight, mw.ff_proj_bias, prefix="ff_p")
+        half_ff = int(mw.ff_proj_weight.shape[0]) // 2
+        val, gate = b.add_slice(ff_proj, [half_ff, half_ff], axis=1, num_outputs=2, prefix="sl_ff")
+        geglu = b.add_mul(val, b.add_gelu(gate, prefix="gelu"), prefix="geglu")
+        ff_out = b.add_linear(geglu, mw.ff_out_weight, mw.ff_out_bias, prefix="ff_o")
+        hs3 = b.add_add(hs2, ff_out, prefix="res_ff")
+        out_tok = b.add_linear(hs3, mw.proj_out_weight, mw.proj_out_bias, prefix="pout")
+        out_nchw = b.add_reshape(b.add_permute(out_tok, 1, prefix="pm_out"), w=self.w, h=self.h, c=self.ch, prefix="rs_out")
+        out = b.add_add(res, out_nchw, prefix="res_out")
+        b._layers.append(_NcnnLayer("Noop", "out_feat", [out], ["feat_out"]))
+        return b.compile(use_fp16=use_fp16, gpu_device=gpu_device)
+
+    def close(self) -> None:
+        for attr in ("_net_pre0", "_net_mid01", "_net_post1"):
+            net = getattr(self, attr, None)
+            if net is not None:
+                net.clear()
+                setattr(self, attr, None)
+
+
 class NcnnVdaRunner:
     """Runs Video Depth Anything spatial backbone, Reassemble, RefineNet, and DPT head on ncnn Vulkan."""
 
@@ -327,6 +440,17 @@ class NcnnVdaRunner:
         self._net_mid = self._build_mid(weights, use_fp16, gpu_device)
         self._net_rf3 = self._build_rf3(weights.refinenets[2], use_fp16, gpu_device)
         self._net_tail = self._build_tail(config, weights, use_fp16, gpu_device)
+        # MotionModules: 0=layer3 (h2,w2), 1=layer4 (h3,w3), 2=path4 (h2,w2), 3=path3 (h1,w1)
+        mm_shapes = (
+            (self._h2, self._w2),
+            (self._h3, self._w3),
+            (self._h2, self._w2),
+            (self._h1, self._w1),
+        )
+        self._motion_nets = tuple(
+            _MotionNcnnModule(config, weights.motion_modules[i], mh, mw, use_fp16, gpu_device)
+            for i, (mh, mw) in enumerate(mm_shapes)
+        )
 
     def _build_backbone(
         self,
@@ -507,7 +631,77 @@ class NcnnVdaRunner:
             return np.ascontiguousarray(arr[0])
         return np.ascontiguousarray(arr)
 
+    def run_motion_module(
+        self,
+        mm_idx: int,
+        feat_nchw: np.ndarray,
+        mctx: Any,
+        slot_offset: int,
+        has_history: bool,
+        kv_work: list[tuple[np.ndarray, np.ndarray]],
+        kv_ring_cursor: int,
+        ring_fn: Any,
+    ) -> tuple[np.ndarray, tuple[tuple[np.ndarray, np.ndarray], tuple[np.ndarray, np.ndarray]]]:
+        from .model import _INFER_LEN
+
+        mn = self._motion_nets[mm_idx]
+        d, ch = mn.d, mn.ch
+        n_heads = self.config.temporal_heads
+        scale = float(1.0 / math.sqrt(ch // n_heads))
+
+        def _ensure_slot(slot: int) -> tuple[np.ndarray, np.ndarray]:
+            while len(kv_work) <= slot:
+                kv_work.append((np.empty((d, _INFER_LEN, ch), dtype=np.float32), np.empty((d, _INFER_LEN, ch), dtype=np.float32)))
+            kb, vb = kv_work[slot]
+            if kb.shape[0] != d or kb.shape[2] != ch:
+                kb = np.empty((d, _INFER_LEN, ch), dtype=np.float32)
+                vb = np.empty((d, _INFER_LEN, ch), dtype=np.float32)
+                kv_work[slot] = (kb, vb)
+            return kb, vb
+
+        feat_mat = self._to_mat(feat_nchw)
+        ex0 = mn._net_pre0.create_extractor()
+        ex0.input("feat", feat_mat)
+        _, hs_m = ex0.extract("hs")
+        _, q0_m = ex0.extract("q0")
+        _, k0_m = ex0.extract("k0")
+        _, v0_m = ex0.extract("v0")
+        k0 = np.ascontiguousarray(np.array(k0_m, dtype=np.float32))
+        v0 = np.ascontiguousarray(np.array(v0_m, dtype=np.float32))
+        kb0, vb0 = _ensure_slot(slot_offset)
+        if not has_history:
+            a0 = ring_fn(k0, k0, v0, kb0, vb0, mctx.attn0.k_pe, mctx.attn0.v_pe, n_heads, scale, False, cursor=2)
+        else:
+            q0 = np.ascontiguousarray(np.array(q0_m, dtype=np.float32))
+            a0 = ring_fn(q0, k0, v0, kb0, vb0, mctx.attn0.k_pe, mctx.attn0.v_pe, n_heads, scale, True, cursor=kv_ring_cursor)
+
+        ex1 = mn._net_mid01.create_extractor()
+        ex1.input("hs", hs_m)
+        ex1.input("attn0", self._ncnn.Mat(np.ascontiguousarray(a0, dtype=np.float32)).clone())
+        _, hs1_m = ex1.extract("hs1")
+        _, q1_m = ex1.extract("q1")
+        _, k1_m = ex1.extract("k1")
+        _, v1_m = ex1.extract("v1")
+        k1 = np.ascontiguousarray(np.array(k1_m, dtype=np.float32))
+        v1 = np.ascontiguousarray(np.array(v1_m, dtype=np.float32))
+        kb1, vb1 = _ensure_slot(slot_offset + 1)
+        if not has_history:
+            a1 = ring_fn(k1, k1, v1, kb1, vb1, mctx.attn1.k_pe, mctx.attn1.v_pe, n_heads, scale, False, cursor=2)
+        else:
+            q1 = np.ascontiguousarray(np.array(q1_m, dtype=np.float32))
+            a1 = ring_fn(q1, k1, v1, kb1, vb1, mctx.attn1.k_pe, mctx.attn1.v_pe, n_heads, scale, True, cursor=kv_ring_cursor)
+
+        ex2 = mn._net_post1.create_extractor()
+        ex2.input("residual", feat_mat)
+        ex2.input("hs1", hs1_m)
+        ex2.input("attn1", self._ncnn.Mat(np.ascontiguousarray(a1, dtype=np.float32)).clone())
+        _, out_m = ex2.extract("feat_out")
+        return self._to_nchw(out_m), ((k0, v0), (k1, v1))
+
     def close(self) -> None:
+        for mn in getattr(self, "_motion_nets", ()):
+            mn.close()
+        self._motion_nets = ()
         for net_attr in ("_net_backbone", "_net_mid", "_net_rf3", "_net_tail"):
             net = getattr(self, net_attr, None)
             if net is not None:

@@ -753,12 +753,13 @@ class VideoDepthAnythingModel:
             l1_rn, l2_rn, l3, l4 = self._ncnn_gpu.run_backbone(pixel_values)
             t_bb = time.perf_counter()
             has_history = self._frame_id >= 0
-            l3, kv_m0 = self._run_motion_module(l3, self._motion_ctxs[0], 0, has_history)
-            l4, kv_m1 = self._run_motion_module(l4, self._motion_ctxs[1], 2, has_history)
+            ring_fn = host_ops.temporal_attn_roll_ring
+            l3, kv_m0 = self._ncnn_gpu.run_motion_module(0, l3, self._motion_ctxs[0], 0, has_history, self._kv_work, self._kv_ring_cursor, ring_fn)
+            l4, kv_m1 = self._ncnn_gpu.run_motion_module(1, l4, self._motion_ctxs[1], 2, has_history, self._kv_work, self._kv_ring_cursor, ring_fn)
             l3_rn, p4 = self._ncnn_gpu.run_mid(l3, l4)
-            p4, kv_m2 = self._run_motion_module(p4, self._motion_ctxs[2], 4, has_history)
+            p4, kv_m2 = self._ncnn_gpu.run_motion_module(2, p4, self._motion_ctxs[2], 4, has_history, self._kv_work, self._kv_ring_cursor, ring_fn)
             p3 = self._ncnn_gpu.run_rf3(p4, l3_rn)
-            p3, kv_m3 = self._run_motion_module(p3, self._motion_ctxs[3], 6, has_history)
+            p3, kv_m3 = self._ncnn_gpu.run_motion_module(3, p3, self._motion_ctxs[3], 6, has_history, self._kv_work, self._kv_ring_cursor, ring_fn)
             depth = self._ncnn_gpu.run_tail(p3, l2_rn, l1_rn)
             new_cache = kv_m0 + kv_m1 + kv_m2 + kv_m3
             if has_history:

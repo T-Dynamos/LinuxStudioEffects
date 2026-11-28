@@ -131,7 +131,7 @@ class AutomaticFramingEffect(FrameEffect):
         min_subject_ratio: float = 0.015,
         lost_hold_frames: int = 30,
         async_tracking: bool = True,
-        track_interval_s: float = 0.20,
+        track_interval_s: float = 0.0,
         name: str | None = None,
         device: ComputeDevice | str = ComputeDevice.CPU,
         enabled: bool = True,

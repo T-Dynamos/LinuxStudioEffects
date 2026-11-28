@@ -408,6 +408,93 @@ def _print_npu_dispatch_breakdown(cpu_model: ModnetModel, npu_model: ModnetModel
     )
 
 
+def _bench_micro(npu_mm: npu_ops.NpuMatMulExecutor, *, runs: int = 8) -> None:
+    """Microbenchmark XCLBIN context switching, M=128 vs M=512 padding, and MODNet kernel shapes."""
+    rng = np.random.default_rng(7)
+    print("\n=== MODNet NPU Microbenchmarks ===")
+
+    # 1. Resident narrow_n vs alternating whole_array <-> narrow_n XCLBIN context switch overhead
+    a_n = rng.standard_normal((512, 64), dtype=np.float32)
+    b_n = rng.standard_normal((64, 32), dtype=np.float32)
+    a_w = rng.standard_normal((128, 64), dtype=np.float32)
+    b_w = rng.standard_normal((64, 128), dtype=np.float32)
+    _ = npu_mm.matmul(a_n, b_n)
+    _ = npu_mm.matmul(a_w, b_w)
+
+    ts_res = []
+    for _ in range(runs):
+        t0 = time.perf_counter()
+        _ = npu_mm.matmul(a_n, b_n)
+        _ = npu_mm.matmul(a_n, b_n)
+        ts_res.append((time.perf_counter() - t0) * 500.0)
+
+    ts_sw = []
+    for _ in range(runs):
+        t0 = time.perf_counter()
+        _ = npu_mm.matmul(a_w, b_w)
+        _ = npu_mm.matmul(a_n, b_n)
+        ts_sw.append((time.perf_counter() - t0) * 500.0)
+
+    print(
+        f"XCLBIN context switch: resident_narrow={np.median(ts_res):.2f}ms/disp | "
+        f"alternating_switch={np.median(ts_sw):.2f}ms/disp (switch~={max(0.0, np.median(ts_sw) - np.median(ts_res)):+.2f}ms)"
+    )
+
+    # 2. M=128 conv_lr16x GEMM: CPU vs whole_array (M_align=128, N_align=128) vs narrow_n (M_align=512, N_align=96)
+    for m_dim, k_dim, n_dim, label in (
+        (128, 32000, 96, "conv_lr16x_256px"),
+        (336, 32000, 96, "conv_lr16x_384px"),
+        (128, 576, 96, "small_M128_K576"),
+    ):
+        am = rng.standard_normal((m_dim, k_dim), dtype=np.float32)
+        bm_96 = rng.standard_normal((k_dim, n_dim), dtype=np.float32)
+        bm_128 = np.zeros((k_dim, 128), dtype=np.float32)
+        bm_128[:, :n_dim] = bm_96
+        _ = am @ bm_96
+        _ = npu_mm.matmul(am, bm_96)
+        _ = npu_mm.matmul(am, bm_128)
+
+        t_cpu, t_nar, t_wh = [], [], []
+        for _ in range(max(4, runs // 2)):
+            tc = time.perf_counter(); _ = am @ bm_96; t_cpu.append((time.perf_counter() - tc) * 1000.0)
+            npu_mm.reset_stats()
+            tn = time.perf_counter(); _ = npu_mm.matmul(am, bm_96); t_nar.append((time.perf_counter() - tn) * 1000.0)
+            tw = time.perf_counter(); _ = npu_mm.matmul(am, bm_128); t_wh.append((time.perf_counter() - tw) * 1000.0)
+        print(
+            f"GEMM {label:18s} ({m_dim}x{k_dim}x{n_dim}): "
+            f"CPU={np.median(t_cpu):6.2f}ms | narrow(M512)={np.median(t_nar):6.2f}ms | whole(M128)={np.median(t_wh):6.2f}ms"
+        )
+
+    # 3. Conv shape matmul+copy breakdown across MODNet hotspots
+    conv_shapes = (
+        ("conv_f0_256", 32768, 315, 16),
+        ("conv_hr2x0_256", 8192, 576, 64),
+        ("conv_lr4x_256", 2048, 800, 32),
+        ("conv_lr8x_256", 512, 2400, 32),
+        ("conv_enc2x_256", 2048, 315, 32),
+        ("blk1_pw_256", 8192, 16, 96),
+        ("conv_last_256", 32, 320, 1280),
+    )
+    print(f"\n{'Micro Shape':18s} {'M':>6s} {'K':>6s} {'N':>5s} {'CPU ms':>8s} {'NPU tot':>8s} {'npu_ms':>8s} {'copy_ms':>8s} {'Speedup':>8s}")
+    for name, m_d, k_d, n_d in conv_shapes:
+        am = rng.standard_normal((m_d, k_d), dtype=np.float32)
+        bm = rng.standard_normal((k_d, n_d), dtype=np.float32)
+        _ = am @ bm
+        _ = npu_mm.matmul(am, bm)
+        npu_mm.reset_stats()
+        tc_l, tn_l = [], []
+        for _ in range(runs):
+            tc = time.perf_counter(); _ = am @ bm; tc_l.append((time.perf_counter() - tc) * 1000.0)
+            tn = time.perf_counter(); _ = npu_mm.matmul(am, bm); tn_l.append((time.perf_counter() - tn) * 1000.0)
+        st = npu_mm.stats
+        c_m = float(np.median(tc_l))
+        n_m = float(np.median(tn_l))
+        print(
+            f"{name:18s} {m_d:6d} {k_d:6d} {n_d:5d} {c_m:8.2f} {n_m:8.2f} "
+            f"{st.npu_wall_s * 1000.0 / runs:8.2f} {st.host_copy_s * 1000.0 / runs:8.2f} {c_m / max(n_m, 1e-6):7.2f}x"
+        )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Microbenchmark MODNet CPU vs NPU inference and per-layer profile.")
     parser.add_argument("--variant", choices=("webcam", "photographic"), default="webcam")
@@ -421,12 +508,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--npu-breakdown", action="store_true", help="Compare only layers offloaded to NPU vs CPU")
     parser.add_argument("--render-1080p", action="store_true", help="Benchmark 1080p background_segmentation YUYV blur render stages")
     parser.add_argument("--async-1080p", action="store_true", help="Simulate 30fps live async 1080p background_segmentation and measure CPU and threads")
+    parser.add_argument("--bench-micro", action="store_true", help="Run NPU GEMM/switch/shape microbenchmarks for MODNet optimization")
     args = parser.parse_args(argv)
 
     npu = probe_npu()
     print(
         f"Env: OPENBLAS={os.environ.get('OPENBLAS_NUM_THREADS')} OMP={os.environ.get('OMP_NUM_THREADS')} "
-        f"LSE={os.environ.get('LSE_THREADS')} | AVX512_MODNET={modnet_host_ops._LIB is not None} | NPU={npu.available} ({npu.reason or 'ready'})"
+        f"LSE={os.environ.get('LSE_THREADS')} | C_EXT=False | NPU={npu.available} ({npu.reason or 'ready'})"
     )
     cfg = get_modnet_config(args.variant, max_size=args.max_size)
     weights = load_from_hf(cfg, local_files_only=args.local_only) if args.real_weights else create_synthetic_weights(cfg)
@@ -485,6 +573,8 @@ def main(argv: list[str] | None = None) -> int:
             _print_npu_dispatch_breakdown(cpu_model, npu_model, rgb)
         if args.render_1080p or args.async_1080p:
             _bench_render_1080p(args.max_size, has_npu=npu.available, run_async=args.async_1080p)
+        if npu_model is not None and args.bench_micro:
+            _bench_micro(npu_model._npu_mm, runs=max(4, args.runs))
     finally:
         cpu_model.close()
         if npu_model is not None:

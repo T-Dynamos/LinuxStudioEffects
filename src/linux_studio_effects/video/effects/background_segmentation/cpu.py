@@ -91,7 +91,7 @@ class BackgroundSegmentationEffect(FrameEffect):
         matte_threshold: tuple[float, float] = (0.0, 1.0),
         temporal_alpha: float = 0.65,
         async_matte: bool = True,
-        matte_interval_s: float = 0.15,
+        matte_interval_s: float = 0.0,
         name: str | None = None,
         device: ComputeDevice | str = ComputeDevice.CPU,
         enabled: bool = True,

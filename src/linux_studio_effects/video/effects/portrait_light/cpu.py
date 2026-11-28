@@ -2,14 +2,6 @@
 
 from __future__ import annotations
 
-import ctypes
-import hashlib
-import os
-from pathlib import Path
-import shutil
-import subprocess
-import tempfile
-
 import numpy as np
 
 from ...models.video_depth_anything import host_ops as vda_host_ops
@@ -24,59 +16,6 @@ from ...pixels import (
     split_yuv422,
 )
 from ..base import ComputeDevice, FrameContext, FrameEffect
-
-_SRC_PATH = Path(__file__).with_name("_light_ops.c")
-_REQUIRED_CPU_FLAGS = frozenset({"avx512f", "avx512bw", "avx512vl", "fma"})
-_C_FLOAT_PTR = ctypes.POINTER(ctypes.c_float)
-_C_U8_PTR = ctypes.POINTER(ctypes.c_uint8)
-
-
-def _load_light_lib() -> ctypes.CDLL | None:
-    if not _SRC_PATH.is_file():
-        return None
-    try:
-        cpuinfo = Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="ignore")
-    except OSError:
-        return None
-    if not any(
-        line.startswith("flags") and _REQUIRED_CPU_FLAGS.issubset(set(line.split(":", 1)[1].split()))
-        for line in cpuinfo.splitlines()
-    ):
-        return None
-    src_hash = hashlib.sha256(_SRC_PATH.read_bytes()).hexdigest()[:16]
-    cache_dir = Path.home() / ".cache" / "linux_studio_effects"
-    try:
-        cache_dir.mkdir(parents=True, exist_ok=True)
-    except OSError:
-        cache_dir = Path(tempfile.gettempdir())
-    so_path = cache_dir / f"_light_ops_{src_hash}.so"
-    if not so_path.is_file():
-        gcc = shutil.which("gcc")
-        if gcc is None:
-            return None
-        tmp_so = cache_dir / f"_light_ops_{src_hash}.{os.getpid()}.tmp.so"
-        proc = subprocess.run(
-            [gcc, "-O3", "-mavx512f", "-mavx512bw", "-mavx512vl", "-mfma", "-shared", "-fPIC", "-o", str(tmp_so), str(_SRC_PATH), "-lm"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if proc.returncode != 0 or not tmp_so.is_file():
-            tmp_so.unlink(missing_ok=True)
-            return None
-        os.replace(tmp_so, so_path)
-    try:
-        lib = ctypes.CDLL(str(so_path))
-    except OSError:
-        return None
-    lib.relight_rgb_u8_f32.argtypes = [_C_U8_PTR, _C_FLOAT_PTR, _C_U8_PTR, ctypes.c_int64]
-    lib.relight_rgb_u8_f32.restype = None
-    lib.relight_luma_u8_f32.argtypes = [_C_U8_PTR, _C_FLOAT_PTR, _C_U8_PTR, ctypes.c_int64]
-    lib.relight_luma_u8_f32.restype = None
-    return lib
-
-
-_LIGHT_LIB: ctypes.CDLL | None = _load_light_lib()
 
 
 def _box_filter_2d(arr: np.ndarray, radius: int) -> np.ndarray:
@@ -100,15 +39,6 @@ def _box_filter_2d(arr: np.ndarray, radius: int) -> np.ndarray:
 def _relight_rgb_u8(src_rgb: np.ndarray, gain_hw3: np.ndarray) -> np.ndarray:
     src_c = np.ascontiguousarray(src_rgb, dtype=np.uint8)
     gain_c = np.ascontiguousarray(gain_hw3, dtype=np.float32)
-    if _LIGHT_LIB is not None:
-        out = np.empty_like(src_c)
-        _LIGHT_LIB.relight_rgb_u8_f32(
-            src_c.ctypes.data_as(_C_U8_PTR),
-            gain_c.ctypes.data_as(_C_FLOAT_PTR),
-            out.ctypes.data_as(_C_U8_PTR),
-            src_c.shape[0] * src_c.shape[1],
-        )
-        return out
     v = src_c.astype(np.float32) * np.float32(1.0 / 255.0)
     g = np.maximum(gain_c, np.float32(0.0))
     out_f = ((g * v) / (np.float32(1.0) + (g - np.float32(1.0)) * v)) * np.float32(255.0)
@@ -118,15 +48,6 @@ def _relight_rgb_u8(src_rgb: np.ndarray, gain_hw3: np.ndarray) -> np.ndarray:
 def _relight_luma_u8(src_y: np.ndarray, gain_hw: np.ndarray) -> np.ndarray:
     src_c = np.ascontiguousarray(src_y, dtype=np.uint8)
     gain_c = np.ascontiguousarray(gain_hw, dtype=np.float32)
-    if _LIGHT_LIB is not None:
-        out = np.empty_like(src_c)
-        _LIGHT_LIB.relight_luma_u8_f32(
-            src_c.ctypes.data_as(_C_U8_PTR),
-            gain_c.ctypes.data_as(_C_FLOAT_PTR),
-            out.ctypes.data_as(_C_U8_PTR),
-            src_c.size,
-        )
-        return out
     v = src_c.astype(np.float32) * np.float32(1.0 / 255.0)
     g = np.maximum(gain_c, np.float32(0.0))
     out_f = ((g * v) / (np.float32(1.0) + (g - np.float32(1.0)) * v)) * np.float32(255.0)

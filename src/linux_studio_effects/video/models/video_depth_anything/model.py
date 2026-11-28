@@ -23,10 +23,9 @@ _OVERLAP = 10
 _INTERP_LEN = 8
 _GAP = (_INFER_LEN - _OVERLAP) * 2 - 1 - (_OVERLAP - _INTERP_LEN)  # 41
 
-# Crossover thresholds measured on NPU1 (4x4 bf16->f32 with N_align=128) vs AVX-512 OpenBLAS:
-# below these sizes, NPU dispatch + N=128 alignment padding outweighs compute savings.
-_NPU_LINEAR_MIN_MACS = 120_000_000
-_NPU_CONV_MIN_MACS = 250_000_000
+# Crossover thresholds for NPU1 (4x4 bf16->f32 with narrow N=64 and standard N=128) vs AVX-512 OpenBLAS.
+_NPU_LINEAR_MIN_MACS = 2_000_000
+_NPU_CONV_MIN_MACS = 8_000_000
 
 
 @dataclass(frozen=True)
@@ -375,7 +374,7 @@ class VideoDepthAnythingModel:
         """Linear projection taking pre-transposed weight (K, N), routing heavy layers to NPU."""
         m, k = x.shape
         _, n = wt.shape
-        if self._npu_mm is not None and n >= 128 and m * k * n >= _NPU_LINEAR_MIN_MACS:
+        if self._npu_mm is not None and n >= 64 and m * k * n >= _NPU_LINEAR_MIN_MACS:
             return self._npu_mm.matmul(x, wt, bias=bias, activation=activation, cache_b=True)
         y = x @ wt
         if bias is not None:
@@ -394,7 +393,7 @@ class VideoDepthAnythingModel:
         padding: int = 0,
         apply_relu: bool = False,
     ) -> np.ndarray:
-        """Conv2d wrapper routing high-FLOP 3x3 s=1 p=1 (C_out >= 32) and 1x1 (C_out >= 128) convolutions to NPU."""
+        """Conv2d wrapper routing high-FLOP 3x3 s=1 p=1 (C_out >= 32) and 1x1 (C_out >= 48) convolutions to NPU."""
         _, c_in, h, w = x.shape
         c_out, _, kh, kw = w4.shape
         w_mat = self._conv_wt(w4)
@@ -409,7 +408,7 @@ class VideoDepthAnythingModel:
                     bias=bias,
                     apply_relu=apply_relu,
                 )
-            if kh == 1 and kw == 1 and padding == 0 and c_out >= 128 and macs >= _NPU_CONV_MIN_MACS:
+            if kh == 1 and kw == 1 and padding == 0 and c_out >= 48 and macs >= _NPU_CONV_MIN_MACS:
                 return self._npu_mm.matmul(
                     x.reshape(c_in, h * w),
                     self._wt(w_mat),
@@ -459,17 +458,29 @@ class VideoDepthAnythingModel:
         _, _, ih, iw = pixel_values.shape
         ph, pw = ih // p, iw // p
 
-        patches = _conv2d_nchw(
-            pixel_values,
-            self._conv_wt(w.patch_weight),
-            w.patch_bias,
-            c_out=cfg.embed_dim,
-            kh=p,
-            kw=p,
-            stride=p,
-            padding=0,
-        )
-        patch_tokens = patches[0].reshape(cfg.embed_dim, ph * pw).T
+        if self._npu_mm is not None:
+            patches_2d = np.ascontiguousarray(
+                pixel_values[0].reshape(3, ph, p, pw, p).transpose(1, 3, 0, 2, 4).reshape(ph * pw, 3 * p * p),
+                dtype=np.float32,
+            )
+            patch_tokens = self._npu_mm.matmul(
+                patches_2d,
+                self._wt(self._conv_wt(w.patch_weight)),
+                bias=w.patch_bias,
+                cache_b=True,
+            )
+        else:
+            patches = _conv2d_nchw(
+                pixel_values,
+                self._conv_wt(w.patch_weight),
+                w.patch_bias,
+                c_out=cfg.embed_dim,
+                kh=p,
+                kw=p,
+                stride=p,
+                padding=0,
+            )
+            patch_tokens = patches[0].reshape(cfg.embed_dim, ph * pw).T
         x = np.concatenate([w.cls_token, patch_tokens], axis=0)
         x = x + self._get_pos_embed(ph, pw)
 
@@ -633,7 +644,14 @@ class VideoDepthAnythingModel:
             feat = np.ascontiguousarray(hidden.reshape(ph, pw, cfg.embed_dim).transpose(2, 0, 1)[None, :, :, :])
             rw = w.reassemble[i]
             c_mid = rw.proj_weight.shape[0]
-            feat = _conv2d_nchw(feat, self._conv_wt(rw.proj_weight), rw.proj_bias, c_out=c_mid)
+            if self._npu_mm is not None:
+                feat = self._npu_mm.conv2d_1x1_nchw(
+                    feat,
+                    self._wt(self._conv_wt(rw.proj_weight)),
+                    bias=rw.proj_bias,
+                )
+            else:
+                feat = _conv2d_nchw(feat, self._conv_wt(rw.proj_weight), rw.proj_bias, c_out=c_mid)
             factor = cfg.reassemble_factors[i]
             if rw.resize_weight is not None:
                 if factor > 1.0:
@@ -645,16 +663,24 @@ class VideoDepthAnythingModel:
                         stride=int(factor),
                     )
                 else:
-                    feat = _conv2d_nchw(
-                        feat,
-                        self._conv_wt(rw.resize_weight),
-                        rw.resize_bias,
-                        c_out=c_mid,
-                        kh=3,
-                        kw=3,
-                        stride=2,
-                        padding=1,
-                    )
+                    if self._npu_mm is not None:
+                        feat = self._npu_mm.conv2d_3x3_s2_p1_nchw(
+                            feat,
+                            self._conv_kykxc_wt(rw.resize_weight),
+                            self._wt(self._conv_wt(rw.resize_weight)),
+                            bias=rw.resize_bias,
+                        )
+                    else:
+                        feat = _conv2d_nchw(
+                            feat,
+                            self._conv_wt(rw.resize_weight),
+                            rw.resize_bias,
+                            c_out=c_mid,
+                            kh=3,
+                            kw=3,
+                            stride=2,
+                            padding=1,
+                        )
             reassembled.append(feat)
 
         layer_1, layer_2, layer_3, layer_4 = reassembled

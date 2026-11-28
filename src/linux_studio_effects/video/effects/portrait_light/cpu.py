@@ -54,6 +54,68 @@ def _relight_luma_u8(src_y: np.ndarray, gain_hw: np.ndarray) -> np.ndarray:
     return np.clip(np.round(out_f), 0.0, 255.0).astype(np.uint8)
 
 
+def draw_light_ball(
+    frame: np.ndarray,
+    pixel_format: str,
+    light_pos: tuple[float, float, float],
+    light_color: tuple[float, float, float] = (1.0, 1.0, 1.0),
+) -> np.ndarray:
+    """Overlay a glowing movable light-ball indicator at the projected light_pos."""
+    fmt = pixel_format.upper()
+    h = frame.shape[0]
+    w = frame.shape[1] * 2 if is_yuv422(fmt) else frame.shape[1]
+    lx, ly, lz = light_pos
+    cx = int(round(np.clip(lx, 0.03, 0.97) * max(w - 1, 1)))
+    cy = int(round(np.clip(ly, 0.04, 0.96) * max(h - 1, 1)))
+    radius = max(10, int(round(min(h, w) * 0.035 / max(lz, 0.45))))
+    halo = int(radius * 1.9)
+
+    y0 = max(0, cy - halo)
+    y1 = min(h, cy + halo + 1)
+    x0 = max(0, cx - halo)
+    x1 = min(w, cx + halo + 1)
+    if is_yuv422(fmt):
+        x0 &= ~1
+        x1 = min(w, (x1 + 1) & ~1)
+    if y1 <= y0 or x1 <= x0:
+        return frame
+
+    yy, xx = np.ogrid[y0:y1, x0:x1]
+    dist = np.sqrt(((xx - cx) ** 2 + (yy - cy) ** 2).astype(np.float32))
+    core = np.clip(1.0 - dist / float(radius), 0.0, 1.0)
+    ring = np.exp(-((dist - float(radius)) ** 2) / max(float(radius) * 0.35, 1.0)) * np.float32(0.85)
+    glow = np.clip(np.exp(-(dist / float(halo)) ** 2 * 2.2) * 0.45 + core * 0.95 + ring, 0.0, 1.0)
+
+    r_col = float(np.clip(light_color[0], 0.2, 1.2))
+    g_col = float(np.clip(light_color[1], 0.2, 1.2))
+    b_col = float(np.clip(light_color[2], 0.2, 1.2))
+    max_c = max(r_col, g_col, b_col, 1e-3)
+    rgb_ball = np.array([r_col / max_c * 255.0, g_col / max_c * 255.0, b_col / max_c * 255.0], dtype=np.float32)
+
+    out = frame.copy()
+    if is_yuv422(fmt):
+        y_ball = np.float32(0.299 * rgb_ball[0] + 0.587 * rgb_ball[1] + 0.114 * rgb_ball[2])
+        u_ball = np.float32(-0.1687 * rgb_ball[0] - 0.3313 * rgb_ball[1] + 0.5 * rgb_ball[2] + 128.0)
+        v_ball = np.float32(0.5 * rgb_ball[0] - 0.4187 * rgb_ball[1] - 0.0813 * rgb_ball[2] + 128.0)
+        y_idx0, y_idx1 = (1, 3) if fmt == "UYVY" else (0, 2)
+        u_idx, v_idx = (0, 2) if fmt == "UYVY" else (1, 3)
+        sub = out[y0:y1, x0 // 2 : x1 // 2, :]
+        g_e = glow[:, 0::2]
+        g_o = glow[:, 1::2]
+        g_c = np.float32(0.5) * (g_e + g_o)
+        sub[:, :, y_idx0] = np.clip(np.round(sub[:, :, y_idx0].astype(np.float32) * (1.0 - g_e) + y_ball * g_e), 0, 255).astype(np.uint8)
+        sub[:, :, y_idx1] = np.clip(np.round(sub[:, :, y_idx1].astype(np.float32) * (1.0 - g_o) + y_ball * g_o), 0, 255).astype(np.uint8)
+        sub[:, :, u_idx] = np.clip(np.round(sub[:, :, u_idx].astype(np.float32) * (1.0 - g_c) + u_ball * g_c), 0, 255).astype(np.uint8)
+        sub[:, :, v_idx] = np.clip(np.round(sub[:, :, v_idx].astype(np.float32) * (1.0 - g_c) + v_ball * g_c), 0, 255).astype(np.uint8)
+        return out
+
+    col = rgb_ball[::-1] if fmt == "BGR3" else rgb_ball
+    patch = out[y0:y1, x0:x1, :].astype(np.float32)
+    a3 = glow[:, :, None]
+    out[y0:y1, x0:x1, :] = np.clip(np.round(patch * (1.0 - a3) + col[None, None, :] * a3), 0, 255).astype(np.uint8)
+    return out
+
+
 _QUALITY_PRESETS: dict[str, dict[str, object]] = {
     "fast": {"variant": "small", "input_size": 196},
     "balanced": {"variant": "base", "input_size": 252},
@@ -88,6 +150,7 @@ class PortraitLightEffect(FrameEffect):
         depth_percentiles: tuple[float, float] = (5.0, 95.0),
         temporal_alpha: float = 0.35,
         visualize_light: bool = False,
+        show_light_ball: bool = False,
         async_depth: bool = True,
         depth_interval_s: float = 0.05,
         name: str | None = None,
@@ -124,6 +187,7 @@ class PortraitLightEffect(FrameEffect):
             depth_percentiles=depth_percentiles,
             temporal_alpha=temporal_alpha,
             visualize_light=visualize_light,
+            show_light_ball=show_light_ball,
             async_depth=async_depth,
             depth_interval_s=depth_interval_s,
         )
@@ -202,6 +266,8 @@ class PortraitLightEffect(FrameEffect):
             self.temporal_alpha = val
         if "visualize_light" in params:
             self.visualize_light = bool(params["visualize_light"])
+        if "show_light_ball" in params:
+            self.show_light_ball = bool(params["show_light_ball"])
         if "async_depth" in params:
             new_async = bool(params["async_depth"])
             if getattr(self, "async_depth", False) and not new_async:
@@ -228,6 +294,7 @@ class PortraitLightEffect(FrameEffect):
             "depth_percentiles",
             "temporal_alpha",
             "visualize_light",
+            "show_light_ball",
             "async_depth",
             "depth_interval_s",
         }
@@ -369,7 +436,8 @@ class PortraitLightEffect(FrameEffect):
         if is_yuv422(fmt):
             y, u, v = split_yuv422(frame, fmt)
             y_lit = _relight_luma_u8(y, light_hw)
-            return pack_yuv422(y_lit, u, v, fmt)
+            out_frame = pack_yuv422(y_lit, u, v, fmt)
+            return draw_light_ball(out_frame, fmt, self.light_pos, self.light_color) if self.show_light_ball else out_frame
 
         lc = self.light_color
         # Blend tint only above ambient baseline so dark room ambient isn't shifted color-wise
@@ -380,7 +448,8 @@ class PortraitLightEffect(FrameEffect):
             gain_3 = np.stack([common + delta * np.float32(lc[2]), common + delta * np.float32(lc[1]), common + delta * np.float32(lc[0])], axis=2)
         else:
             gain_3 = np.stack([common + delta * np.float32(lc[0]), common + delta * np.float32(lc[1]), common + delta * np.float32(lc[2])], axis=2)
-        return _relight_rgb_u8(frame, gain_3)
+        out_frame = _relight_rgb_u8(frame, gain_3)
+        return draw_light_ball(out_frame, fmt, self.light_pos, self.light_color) if self.show_light_ball else out_frame
 
     def process(self, frame: np.ndarray, ctx: FrameContext | None = None) -> np.ndarray:
         pixel_format = (

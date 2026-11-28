@@ -1150,30 +1150,27 @@ class NpuMatMulExecutor:
                 t0 = time.perf_counter()
                 with a_view.overwrite() as dst_a_2d:
                     dst_u16 = dst_a_2d.view(np.uint16)
-                    if top_halo == 0 and halo_m <= m_pad:
-                        _im2col_kxk_kykxc_bf16_pad(
+                    direct_to_dst = top_halo == 0 and halo_m <= m_pad
+                    target_u16 = dst_u16 if direct_to_dst else self._get_conv_strip_a_u16(halo_m, k_pad)
+                    if ksize == 3 and stride == 1 and padding == 1:
+                        host_ops.im2col_3x3_s1_p1_kykxc_bf16_pad(
                             x_halo,
-                            dst_u16,
-                            ksize=ksize,
-                            stride=1,
-                            padding=padding,
+                            target_u16,
                             zero_tail=False,
                         )
-                        if m_pad > chunk_m:
-                            dst_u16[chunk_m:] = 0
                     else:
-                        tmp_u16 = self._get_conv_strip_a_u16(halo_m, k_pad)
                         _im2col_kxk_kykxc_bf16_pad(
                             x_halo,
-                            tmp_u16,
+                            target_u16,
                             ksize=ksize,
                             stride=1,
                             padding=padding,
                             zero_tail=False,
                         )
-                        np.copyto(dst_u16[:chunk_m], tmp_u16[top_halo * ow : top_halo * ow + chunk_m])
-                        if m_pad > chunk_m:
-                            dst_u16[chunk_m:] = 0
+                    if not direct_to_dst:
+                        np.copyto(dst_u16[:chunk_m], target_u16[top_halo * ow : top_halo * ow + chunk_m])
+                    if m_pad > chunk_m:
+                        dst_u16[chunk_m:] = 0
                 self.stats.host_copy_s += time.perf_counter() - t0
 
                 t1 = time.perf_counter()

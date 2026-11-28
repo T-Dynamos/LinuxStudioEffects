@@ -16,13 +16,14 @@ from typing import Any
 
 import numpy as np
 from rich.text import Text
-from textual import work
+from textual import events, work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, VerticalScroll
 from textual.widgets import Button, Footer, Header, RadioButton, RadioSet, RichLog, Static, Switch
 
 from .npu import probe_npu
+from .video.effects.aesthetic_light.cpu import LIGHT_SOURCE_PRESETS
 from .video import (
     ComputeDevice,
     FrameContext,
@@ -321,6 +322,75 @@ class LiveControllerEffect(FrameEffect):
             self._dims = None
 
 
+class LightBallPad(Static):
+    """Interactive 2D pad for moving the light ball direction (click or drag)."""
+
+    _PAD_W = 21
+    _PAD_H = 4
+
+    def __init__(self, pos: tuple[float, float, float], enabled: bool, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self._pos = pos
+        self._enabled = enabled
+        self._dragging = False
+
+    def set_state(self, pos: tuple[float, float, float], enabled: bool) -> None:
+        self._pos = pos
+        self._enabled = enabled
+        self.update(self._render_pad())
+
+    def _render_pad(self) -> Text:
+        lx, ly, lz = self._pos
+        # Map [-0.5, 1.5] -> [0, W-1] / [0, H-1]
+        gx = int(round(np.clip((lx + 0.5) / 2.0, 0.0, 1.0) * (self._PAD_W - 1)))
+        gy = int(round(np.clip((ly + 0.5) / 2.0, 0.0, 1.0) * (self._PAD_H - 1)))
+        ball_ch = "◉" if self._enabled else "○"
+        lines: list[str] = []
+        for y in range(self._PAD_H):
+            row: list[str] = []
+            for x in range(self._PAD_W):
+                if x == gx and y == gy:
+                    row.append(ball_ch)
+                elif x == self._PAD_W // 2 and y == self._PAD_H // 2:
+                    row.append("+")
+                else:
+                    row.append("·")
+            lines.append("".join(row))
+        status = "ON" if self._enabled else "OFF"
+        hdr = f"Light Ball [{status}] x={lx:+.2f} y={ly:+.2f} z={lz:.2f}"
+        color = "bold yellow" if self._enabled else "dim"
+        return Text.from_markup(f"[{color}]{hdr}[/]\n" + "\n".join(lines))
+
+    def on_mount(self) -> None:
+        self.update(self._render_pad())
+
+    def _move_from_event(self, event: events.MouseEvent) -> None:
+        # Row 0 is the header label; pad rows start at y=1.
+        px = int(event.x)
+        py = int(event.y) - 1
+        if py < 0:
+            return
+        nx = float(np.clip(px / max(self._PAD_W - 1, 1), 0.0, 1.0)) * 2.0 - 0.5
+        ny = float(np.clip(py / max(self._PAD_H - 1, 1), 0.0, 1.0)) * 2.0 - 0.5
+        app = self.app
+        if isinstance(app, StudioEffectsApp):
+            app._set_light_pos((round(nx, 2), round(ny, 2), self._pos[2]))
+
+    def on_mouse_down(self, event: events.MouseDown) -> None:
+        self._dragging = True
+        self.capture_mouse()
+        self._move_from_event(event)
+
+    def on_mouse_move(self, event: events.MouseMove) -> None:
+        if self._dragging:
+            self._move_from_event(event)
+
+    def on_mouse_up(self, event: events.MouseUp) -> None:
+        if self._dragging:
+            self._dragging = False
+            self.release_mouse()
+
+
 class StudioEffectsApp(App[None]):
     """Interactive Textual studio control UI for LinuxStudioEffects."""
 
@@ -372,11 +442,19 @@ class StudioEffectsApp(App[None]):
         height: 7;
         border: round $panel;
     }
+    #light_pad {
+        height: 6;
+        width: 34;
+        padding: 0 1;
+        border: round $accent;
+        background: $surface;
+    }
     """
 
     BINDINGS = [
         Binding("q", "quit", "Quit"),
         Binding("m", "toggle_mirror", "Mirror"),
+        Binding("l", "toggle_light_ball", "LightBall"),
         Binding("1", "select_effect('portrait_blur')", "Blur"),
         Binding("2", "select_effect('aesthetic_light')", "Aesthetic"),
         Binding("3", "select_effect('portrait_light')", "PortraitLight"),
@@ -394,6 +472,8 @@ class StudioEffectsApp(App[None]):
         self._model_size: int | None = getattr(args, "input_size", None)
         self._mirror: bool = bool(args.mirror)
         self._light_source: str = getattr(args, "light_source", "left")
+        self._light_pos: tuple[float, float, float] = LIGHT_SOURCE_PRESETS.get(self._light_source, (0.35, 0.25, 1.15))
+        self._show_light_ball: bool = False
         self._color_preset: str = getattr(args, "light_color_preset", "warm_white")
         self._intensity: float = float(args.light_intensity) if args.light_intensity is not None else 2.25
         self._blur_strength: float = float(args.blur_strength)
@@ -407,6 +487,7 @@ class StudioEffectsApp(App[None]):
         self._controller: LiveControllerEffect | None = None
         self._last_pipe_stats: PipelineStats | None = None
         self._stream_start_t = time.perf_counter()
+        self._update_samples: deque[tuple[float, int]] = deque(maxlen=8)
         self._stats_timer: Any = None
 
     def compose(self) -> ComposeResult:
@@ -452,6 +533,15 @@ class StudioEffectsApp(App[None]):
                     for col in _COLOR_PRESETS:
                         yield Button(col, id=f"col_{col}", variant="primary" if col == self._color_preset else "default")
                 with Horizontal(classes="btn_row"):
+                    yield Button("Ball: OFF", id="light_ball_toggle")
+                    yield Button("←", id="lpos_left")
+                    yield Button("↑", id="lpos_up")
+                    yield Button("↓", id="lpos_down")
+                    yield Button("→", id="lpos_right")
+                    yield Button("Z-", id="lpos_near")
+                    yield Button("Z+", id="lpos_far")
+                yield LightBallPad(self._light_pos, self._show_light_ball, id="light_pad")
+                with Horizontal(classes="btn_row"):
                     yield Button("Int -", id="int_dec")
                     yield Button("Int +", id="int_inc")
                     yield Button("Blur -", id="blur_dec")
@@ -473,7 +563,8 @@ class StudioEffectsApp(App[None]):
         return (
             f"Active: [bold]{self._effect_name}[/] ({self._device}, {self._quality}, model={ms_txt}, "
             f"in={self._in_size[0]}x{self._in_size[1]}, mirror={self._mirror}) | "
-            f"light={self._color_preset}@{self._light_source} int={self._intensity:.2f} | "
+            f"light={self._color_preset}@{self._light_source} pos=({self._light_pos[0]:.2f},{self._light_pos[1]:.2f},{self._light_pos[2]:.2f}) "
+            f"ball={self._show_light_ball} int={self._intensity:.2f} | "
             f"blur={self._blur_strength:.2f} dof={self._dof_range:.2f} | bg={self._bg_mode} zoom<={self._max_zoom:.2f}"
         )
 
@@ -500,9 +591,19 @@ class StudioEffectsApp(App[None]):
                 if self._device in ("auto", "npu") and self.args.cpu_composite:
                     opts["use_npu_composite"] = False
             elif eff == "portrait_light":
-                opts.update(intensity=self._intensity)
+                opts.update(
+                    intensity=self._intensity,
+                    light_pos=self._light_pos,
+                    show_light_ball=self._show_light_ball,
+                )
             else:
-                opts.update(source=self._light_source, color_preset=self._color_preset, intensity=self._intensity)
+                opts.update(
+                    source=self._light_source,
+                    light_pos=self._light_pos,
+                    color_preset=self._color_preset,
+                    intensity=self._intensity,
+                    show_light_ball=self._show_light_ball,
+                )
         elif eff in ("background_segmentation", "automatic_framing"):
             opts.update(
                 quality=self._quality,
@@ -539,7 +640,17 @@ class StudioEffectsApp(App[None]):
             return
         banner = banners.first(Static)
         st = self._controller.snapshot_stats()
-        elapsed = _fmt_elapsed(time.perf_counter() - self._stream_start_t)
+        now = time.perf_counter()
+        elapsed = _fmt_elapsed(now - self._stream_start_t)
+        cur_updates = int(st["updates"])
+        if self._update_samples and cur_updates < self._update_samples[-1][1]:
+            self._update_samples.clear()
+        self._update_samples.append((now, cur_updates))
+        if len(self._update_samples) >= 2:
+            t_old, u_old = self._update_samples[0]
+            updates_per_s = (cur_updates - u_old) / max(now - t_old, 1e-6)
+        else:
+            updates_per_s = 0.0
         ps = self._last_pipe_stats
         video_lag_ms = ps.avg_lag_ms if ps is not None else st["ema_ms"]
         fps_txt = (
@@ -557,7 +668,7 @@ class StudioEffectsApp(App[None]):
         )
         line2 = (
             f"[dim]Effect lag vs video:[/] [bold yellow]{lag_ms:.0f}ms[/] ([cyan]{lag_frames}f[/], ema={st['ema_lag_ms']:.0f}ms)  |  "
-            f"[dim]Model:[/] [magenta]{m_txt}[/] (updates={st['updates']})  |  mirror={st['mirror']}"
+            f"[dim]Model:[/] [magenta]{m_txt}[/] ({updates_per_s:.1f} updates/s)  |  mirror={st['mirror']}"
         )
         banner.update(Text.from_markup(f"{line1}\n{line2}"))
 
@@ -723,10 +834,62 @@ class StudioEffectsApp(App[None]):
             self.query_one("#params_readout", Static).update(Text.from_markup(self._params_summary()))
             self._log(f"Mirror -> {self._mirror}")
 
+    def _set_light_pos(self, pos: tuple[float, float, float]) -> None:
+        lx = round(float(np.clip(pos[0], -1.5, 1.5)), 2)
+        ly = round(float(np.clip(pos[1], -1.5, 1.5)), 2)
+        lz = round(float(np.clip(pos[2], 0.35, 2.5)), 2)
+        self._light_pos = (lx, ly, lz)
+        if self._controller and self._effect_name in ("aesthetic_light", "portrait_light"):
+            self._controller.update_params(light_pos=self._light_pos)
+        pads = self.query("#light_pad")
+        if pads:
+            pads.first(LightBallPad).set_state(self._light_pos, self._show_light_ball)
+        self.query_one("#params_readout", Static).update(Text.from_markup(self._params_summary()))
+
+    def action_toggle_light_ball(self) -> None:
+        self._show_light_ball = not self._show_light_ball
+        if self._controller and self._effect_name in ("aesthetic_light", "portrait_light"):
+            self._controller.update_params(show_light_ball=self._show_light_ball)
+        btns = self.query("#light_ball_toggle")
+        if btns:
+            b = btns.first(Button)
+            b.label = f"Ball: {'ON' if self._show_light_ball else 'OFF'}"
+            b.variant = "primary" if self._show_light_ball else "default"
+        pads = self.query("#light_pad")
+        if pads:
+            pads.first(LightBallPad).set_state(self._light_pos, self._show_light_ball)
+        self.query_one("#params_readout", Static).update(Text.from_markup(self._params_summary()))
+        self._log(f"Light ball -> {'ON' if self._show_light_ball else 'OFF'}")
+
     def on_button_pressed(self, event: Button.Pressed) -> None:
         bid = event.button.id or ""
+        if bid == "light_ball_toggle":
+            self.action_toggle_light_ball()
+            return
+        if bid in ("lpos_left", "lpos_right", "lpos_up", "lpos_down", "lpos_near", "lpos_far"):
+            lx, ly, lz = self._light_pos
+            step = 0.12
+            if bid == "lpos_left":
+                lx -= step
+            elif bid == "lpos_right":
+                lx += step
+            elif bid == "lpos_up":
+                ly -= step
+            elif bid == "lpos_down":
+                ly += step
+            elif bid == "lpos_near":
+                lz -= 0.15
+            elif bid == "lpos_far":
+                lz += 0.15
+            self._set_light_pos((lx, ly, lz))
+            return
         if bid.startswith("src_"):
             self._light_source = bid.removeprefix("src_")
+            if self._light_source in LIGHT_SOURCE_PRESETS:
+                self._light_pos = LIGHT_SOURCE_PRESETS[self._light_source]
+                pads = self.query("#light_pad")
+                if pads:
+                    pads.first(LightBallPad).set_state(self._light_pos, self._show_light_ball)
             if self._controller and self._effect_name == "aesthetic_light":
                 self._controller.update_params(source=self._light_source)
                 self._log(f"Light source -> {self._light_source}")

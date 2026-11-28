@@ -13,6 +13,7 @@ from ..portrait_light.cpu import (
     _box_filter_2d,
     _relight_luma_u8,
     _relight_rgb_u8,
+    draw_light_ball,
 )
 
 LIGHT_SOURCE_PRESETS: dict[str, tuple[float, float, float]] = {
@@ -66,6 +67,7 @@ class AestheticLightEffect(PortraitLightEffect):
         depth_percentiles: tuple[float, float] = (5.0, 95.0),
         temporal_alpha: float = 0.35,
         visualize_light: bool = False,
+        show_light_ball: bool = False,
         async_depth: bool = True,
         depth_interval_s: float = 0.05,
         name: str | None = None,
@@ -119,6 +121,7 @@ class AestheticLightEffect(PortraitLightEffect):
             depth_percentiles=depth_percentiles,
             temporal_alpha=temporal_alpha,
             visualize_light=visualize_light,
+            show_light_ball=show_light_ball,
             async_depth=async_depth,
             depth_interval_s=depth_interval_s,
             name=name,
@@ -346,7 +349,8 @@ class AestheticLightEffect(PortraitLightEffect):
             dv = (r_pair - y_norm) * np.float32(64.0) * y_pair
             u_out = np.clip(np.round(u.astype(np.float32) + du), 0.0, 255.0).astype(np.uint8)
             v_out = np.clip(np.round(v.astype(np.float32) + dv), 0.0, 255.0).astype(np.uint8)
-            return pack_yuv422(y_lit, u_out, v_out, fmt)
+            out_frame = pack_yuv422(y_lit, u_out, v_out, fmt)
+            return draw_light_ball(out_frame, fmt, self.light_pos, self.light_color) if self.show_light_ball else out_frame
 
         r_gain = base_hw * np.float32(sc[0]) + key_hw * np.float32(lc[0])
         g_gain = base_hw * np.float32(sc[1]) + key_hw * np.float32(lc[1])
@@ -355,7 +359,8 @@ class AestheticLightEffect(PortraitLightEffect):
             gain_3 = np.stack([b_gain, g_gain, r_gain], axis=2)
         else:
             gain_3 = np.stack([r_gain, g_gain, b_gain], axis=2)
-        return _relight_rgb_u8(frame, gain_3)
+        out_frame = _relight_rgb_u8(frame, gain_3)
+        return draw_light_ball(out_frame, fmt, self.light_pos, self.light_color) if self.show_light_ball else out_frame
 
     def teardown(self) -> None:
         self._last_key_map = None

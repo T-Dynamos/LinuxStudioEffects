@@ -322,6 +322,59 @@ class LiveControllerEffect(FrameEffect):
             self._dims = None
 
 
+_QUALITY_LEVELS: tuple[tuple[str, str, int, int], ...] = (
+    ("ultra-fast", "fast", 160, 140),
+    ("fast", "fast", 256, 196),
+    ("balanced", "balanced", 256, 252),
+    ("high", "high", 384, 336),
+    ("ultra", "high", 512, 392),
+)
+
+
+class QualitySlider(Static):
+    """Clickable/draggable unified Quality + Model Resolution slider."""
+
+    _BAR_W = 20
+
+    def __init__(self, level: int, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self._level = max(0, min(len(_QUALITY_LEVELS) - 1, level))
+        self._dragging = False
+
+    def set_level(self, level: int) -> None:
+        self._level = max(0, min(len(_QUALITY_LEVELS) - 1, level))
+        self.update(self._render_slider())
+
+    def _render_slider(self) -> Text:
+        label, _, m_sz, v_sz = _QUALITY_LEVELS[self._level]
+        filled = int(round(((self._level + 1) / len(_QUALITY_LEVELS)) * self._BAR_W))
+        bar = "█" * filled + "░" * (self._BAR_W - filled)
+        return Text.from_markup(f"[bold cyan][{bar}][/] [bold]{label}[/] (seg={m_sz}px / depth={v_sz}px)")
+
+    def on_mount(self) -> None:
+        self.update(self._render_slider())
+
+    def _set_from_event(self, event: events.MouseEvent) -> None:
+        idx = int(round(np.clip((event.x - 1) / max(self._BAR_W - 1, 1), 0.0, 1.0) * (len(_QUALITY_LEVELS) - 1)))
+        app = self.app
+        if isinstance(app, StudioEffectsApp):
+            app._set_quality_level(idx)
+
+    def on_mouse_down(self, event: events.MouseDown) -> None:
+        self._dragging = True
+        self.capture_mouse()
+        self._set_from_event(event)
+
+    def on_mouse_move(self, event: events.MouseMove) -> None:
+        if self._dragging:
+            self._set_from_event(event)
+
+    def on_mouse_up(self, event: events.MouseUp) -> None:
+        if self._dragging:
+            self._dragging = False
+            self.release_mouse()
+
+
 class LightBallPad(Static):
     """Interactive 2D pad for moving the light ball direction (click or drag)."""
 
@@ -442,6 +495,12 @@ class StudioEffectsApp(App[None]):
         height: 7;
         border: round $panel;
     }
+    #quality_slider {
+        height: 1;
+        width: 1fr;
+        content-align: left middle;
+        padding: 0 1;
+    }
     #light_pad {
         height: 6;
         width: 34;
@@ -468,8 +527,10 @@ class StudioEffectsApp(App[None]):
         self._effect_name: str = args.effect
         self._device: str = args.device
         self._quality: str = args.quality
-        self._in_size: tuple[int, int] = (int(args.in_size[0]), int(args.in_size[1]))
         self._model_size: int | None = getattr(args, "input_size", None)
+        _default_lvl = {"fast": 1, "balanced": 2, "high": 3}.get(self._quality, 2)
+        self._quality_level: int = _default_lvl
+        self._in_size: tuple[int, int] = (int(args.in_size[0]), int(args.in_size[1]))
         self._mirror: bool = bool(args.mirror)
         self._light_source: str = getattr(args, "light_source", "left")
         self._light_pos: tuple[float, float, float] = LIGHT_SOURCE_PRESETS.get(self._light_source, (0.35, 0.25, 1.15))
@@ -503,22 +564,15 @@ class StudioEffectsApp(App[None]):
                 with RadioSet(id="device_radio"):
                     for dev in ("auto", "npu", "cpu"):
                         yield RadioButton(dev.upper(), id=f"dev_{dev}", value=(dev == self._device))
-                yield Static("Quality", classes="section_title")
-                with RadioSet(id="quality_radio"):
-                    for q in ("fast", "balanced", "high"):
-                        yield RadioButton(q, id=f"qual_{q}", value=(q == self._quality))
                 with Horizontal(id="mirror_row"):
                     yield Static("Mirror: ")
                     yield Switch(value=self._mirror, id="mirror_switch")
             with VerticalScroll(id="controls_panel"):
-                yield Static("Model Size & Input Resolution", classes="section_title")
+                yield Static("Quality / Model Resolution & Input Resolution", classes="section_title")
                 with Horizontal(classes="btn_row"):
-                    yield Button("model:auto", id="msize_auto", variant="primary" if self._model_size is None else "default")
-                    ms_choices: list[int] = [160, 256, 384, 512]
-                    if self._model_size is not None and self._model_size not in ms_choices:
-                        ms_choices.append(self._model_size)
-                    for sz in ms_choices:
-                        yield Button(f"{sz}px", id=f"msize_{sz}", variant="primary" if self._model_size == sz else "default")
+                    yield Button("Qual -", id="qual_dec")
+                    yield QualitySlider(self._quality_level, id="quality_slider")
+                    yield Button("Qual +", id="qual_inc")
                 with Horizontal(classes="btn_row"):
                     res_choices: list[tuple[int, int]] = [(1920, 1080), (1280, 720), (640, 480)]
                     if self._in_size not in res_choices:
@@ -577,10 +631,11 @@ class StudioEffectsApp(App[None]):
         opts: dict[str, Any] = {}
         eff = self._effect_name
         if eff in ("portrait_blur", "portrait_light", "aesthetic_light"):
+            _, _, _, vda_sz = _QUALITY_LEVELS[self._quality_level]
             opts.update(
                 quality=self._quality,
                 variant=getattr(self.args, "variant", None),
-                input_size=self._model_size,
+                input_size=self._model_size if self._model_size is not None else vda_sz,
                 use_real_weights=use_real,
                 local_files_only=self.args.local_only,
                 async_depth=use_async,
@@ -605,13 +660,13 @@ class StudioEffectsApp(App[None]):
                     show_light_ball=self._show_light_ball,
                 )
         elif eff in ("background_segmentation", "automatic_framing"):
+            _, _, modnet_sz, _ = _QUALITY_LEVELS[self._quality_level]
             opts.update(
                 quality=self._quality,
+                max_size=self._model_size if self._model_size is not None else modnet_sz,
                 use_real_weights=use_real,
                 local_files_only=self.args.local_only,
             )
-            if self._model_size is not None:
-                opts["max_size"] = self._model_size
             if eff == "background_segmentation":
                 opts.update(mode=self._bg_mode, blur_strength=self._blur_strength, async_matte=use_async)
             else:
@@ -813,6 +868,16 @@ class StudioEffectsApp(App[None]):
 
         self.set_timer(0.15, _relaunch)
 
+    def _set_quality_level(self, level: int) -> None:
+        self._quality_level = max(0, min(len(_QUALITY_LEVELS) - 1, level))
+        _, q_name, _, _ = _QUALITY_LEVELS[self._quality_level]
+        self._quality = q_name
+        self._model_size = None
+        sliders = self.query("#quality_slider")
+        if sliders:
+            sliders.first(QualitySlider).set_level(self._quality_level)
+        self._rebuild_effect()
+
     def on_radio_set_changed(self, event: RadioSet.Changed) -> None:
         rid = event.radio_set.id
         bid = event.pressed.id or ""
@@ -820,8 +885,6 @@ class StudioEffectsApp(App[None]):
             self._effect_name = bid.removeprefix("eff_")
         elif rid == "device_radio" and bid.startswith("dev_"):
             self._device = bid.removeprefix("dev_")
-        elif rid == "quality_radio" and bid.startswith("qual_"):
-            self._quality = bid.removeprefix("qual_")
         else:
             return
         self._rebuild_effect()
@@ -865,6 +928,9 @@ class StudioEffectsApp(App[None]):
         bid = event.button.id or ""
         if bid == "light_ball_toggle":
             self.action_toggle_light_ball()
+            return
+        if bid in ("qual_dec", "qual_inc"):
+            self._set_quality_level(self._quality_level + (-1 if bid == "qual_dec" else 1))
             return
         if bid in ("lpos_left", "lpos_right", "lpos_up", "lpos_down", "lpos_near", "lpos_far"):
             lx, ly, lz = self._light_pos
@@ -919,14 +985,6 @@ class StudioEffectsApp(App[None]):
             self._max_zoom = round(max(1.0, min(3.0, self._max_zoom + (-0.2 if bid == "zoom_dec" else 0.2))), 2)
             if self._controller and self._effect_name == "automatic_framing":
                 self._controller.update_params(max_zoom=self._max_zoom)
-        elif bid.startswith("msize_"):
-            raw = bid.removeprefix("msize_")
-            self._model_size = None if raw == "auto" else int(raw)
-            for btn in self.query("Button"):
-                if (btn.id or "").startswith("msize_"):
-                    btn.variant = "primary" if btn.id == bid else "default"
-            self._rebuild_effect()
-            return
         elif bid.startswith("res_"):
             self._in_size = _parse_size(bid.removeprefix("res_"))
             self.args.in_size = self._in_size

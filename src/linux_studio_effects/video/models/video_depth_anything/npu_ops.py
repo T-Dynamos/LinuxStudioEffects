@@ -64,9 +64,9 @@ _N_ALIGN_NARROW = _TN  # 32
 _NARROW_N_THRESHOLD = 96
 
 # Shared host-visible NPU scratchpad capacities for DispatchTime xclbins.
-_MAX_A_ELEMS = 16 * 1024 * 1024  # 32 MiB bf16
+_MAX_A_ELEMS = 40 * 1024 * 1024  # 80 MiB bf16 (fits VDA 252px/MODNet 384px in 1 chunk)
 _MAX_B_ELEMS = 9 * 1024 * 1024   # 18 MiB bf16
-_MAX_C_ELEMS = 8 * 1024 * 1024   # 32 MiB f32 (or 16 MiB bf16)
+_MAX_C_ELEMS = 16 * 1024 * 1024  # 64 MiB f32 (or 32 MiB bf16)
 _MAX_EXACT_IO_CACHE = 32
 
 
@@ -81,61 +81,6 @@ class NpuExecStats:
     dispatches: int = 0
     npu_wall_s: float = 0.0
     host_copy_s: float = 0.0
-
-
-_IM2COL_STAGE_TLS = threading.local()
-
-
-def _get_im2col_stage(rows: int, cols: int) -> np.ndarray:
-    needed = rows * cols
-    buf: np.ndarray | None = getattr(_IM2COL_STAGE_TLS, "buf", None)
-    if buf is None or buf.size < needed:
-        buf = np.empty((needed,), dtype=np.uint16)
-        _IM2COL_STAGE_TLS.buf = buf
-    return buf[:needed].reshape(rows, cols)
-
-
-def _im2col_kxk_kykxc_bf16_pad(
-    x_nchw: np.ndarray,
-    dst_a_2d: np.ndarray,
-    *,
-    ksize: int,
-    stride: int,
-    padding: int,
-    zero_tail: bool = True,
-) -> None:
-    """Convert (1, C_in, H, W) float32 to bf16 once in cached RAM, then copy sequentially to NPU BO."""
-    _, c_in, h, w = x_nchw.shape
-    oh = (h + 2 * padding - ksize) // stride + 1
-    ow = (w + 2 * padding - ksize) // stride + 1
-    hw_out = oh * ow
-    k_elems = ksize * ksize * c_in
-    dst = dst_a_2d.view(np.uint16) if dst_a_2d.dtype != np.uint16 else dst_a_2d
-
-    x_c = np.ascontiguousarray(x_nchw[0], dtype=np.float32)
-    x_bf = np.empty_like(x_c, dtype=bfloat16)
-    np.copyto(x_bf, x_c, casting="unsafe")
-    x_u16 = x_bf.view(np.uint16)
-
-    if padding > 0:
-        hwc = np.zeros((h + 2 * padding, w + 2 * padding, c_in), dtype=np.uint16)
-        hwc[padding : padding + h, padding : padding + w, :] = x_u16.transpose(1, 2, 0)
-    else:
-        hwc = np.ascontiguousarray(x_u16.transpose(1, 2, 0))
-
-    stage = _get_im2col_stage(hw_out, k_elems)
-    out_5d = stage.reshape(oh, ow, ksize, ksize, c_in)
-    y_end = oh * stride
-    x_end = ow * stride
-    for ky in range(ksize):
-        ys = slice(ky, ky + y_end, stride)
-        for kx in range(ksize):
-            out_5d[:, :, ky, kx, :] = hwc[ys, kx : kx + x_end : stride, :]
-    np.copyto(dst[:hw_out, :k_elems], stage)
-    if dst.shape[1] > k_elems:
-        dst[:hw_out, k_elems:] = 0
-    if zero_tail and dst.shape[0] > hw_out:
-        dst[hw_out:, :] = 0
 
 
 def _build_matmul_design(
@@ -185,10 +130,11 @@ def _build_matmul_design(
         M: DispatchTime[np.int32],
         K: DispatchTime[np.int32],
         N: DispatchTime[np.int32],
+        act_mode: DispatchTime[np.int32],
     ):
         fifo_depth = 2
         # Always accumulate partial products in fp32 inside L1; in bf16 output
-        # mode, convert once after all K iterations so precision is preserved.
+        # mode, apply optional activation epilogue in f32 then cast once after all K iterations.
         matmul_kernel = kernels.mm(
             dim_m=_TM,
             dim_k=_TK,
@@ -198,6 +144,7 @@ def _build_matmul_design(
             round_conv_even=True,
         )
         zero_kernel = kernels.zero(_TM * _TN, np.float32)
+        act_kernel = kernels.mm_activation_epilogue(_TM * _TN) if output_bf16 else None
         cast_kernel = kernels.convert_copy(_TM * _TN) if output_bf16 else None
         dims = matmul_kernel.stream_dims
 
@@ -206,7 +153,7 @@ def _build_matmul_design(
         C_l1_ty = np.ndarray[(_TM, _TN), np.dtype[c_out_dtype]]
         B_l2_ty = np.ndarray[(_TK * _TN,), np.dtype[bfloat16]]
         C_l2_ty = np.ndarray[(_TM * _TN * _NROWS,), np.dtype[c_out_dtype]]
-        rtp_ty = np.ndarray[(2,), np.dtype[np.int32]]
+        rtp_ty = np.ndarray[(3,), np.dtype[np.int32]]
 
         A_l3l2_fifos: list[ObjectFifo] = []
         B_l3l2_fifos: list[ObjectFifo] = []
@@ -283,10 +230,11 @@ def _build_matmul_design(
                 for row in range(_NROWS)
             ]
 
-            def core_fn(in_a, in_b, out_c, c_acc, zero, matmul, cast, rtp, barrier):
+            def core_fn(in_a, in_b, out_c, c_acc, zero, matmul, act, cast, rtp, barrier):
                 barrier.wait_for_value(1)
                 k_iters = rtp[0]
                 n_tiles = rtp[1]
+                mode = rtp[2]
                 barrier.release_with_value(1)
                 for _ in range_(n_tiles):
                     zero(c_acc)
@@ -296,6 +244,8 @@ def _build_matmul_design(
                         matmul(elem_in_a, elem_in_b, c_acc)
                         in_a.release(1)
                         in_b.release(1)
+                    if mode > 0:
+                        act(c_acc, c_acc, _TM * _TN, mode)
                     elem_out = out_c.acquire(1)
                     cast(c_acc, elem_out, _TM * _TN)
                     out_c.release(1)
@@ -321,7 +271,7 @@ def _build_matmul_design(
             a_cons = A_l2l1_cols[col][row].cons() if narrow_n else A_l2l1_rows[row].cons()
             fn_args: list[Any] = [a_cons, B_l2l1_fifos[col].cons(), C_l1l2_fifos[row][col].prod()]
             if output_bf16:
-                fn_args.extend([c_accs[row][col], zero_kernel, matmul_kernel, cast_kernel])
+                fn_args.extend([c_accs[row][col], zero_kernel, matmul_kernel, act_kernel, cast_kernel])
             else:
                 fn_args.extend([zero_kernel, matmul_kernel])
             fn_args.extend([rtps[row][col], barriers[row][col]])
@@ -338,7 +288,7 @@ def _build_matmul_design(
             B_prods = [f.prod(tile=Tile(col, 0)) for col, f in enumerate(B_l3l2_fifos)]
             C_conses = [f.cons(tile=Tile(col, 0)) for col, f in enumerate(C_l2l3_fifos)]
 
-            def sequence(A_h, B_h, C_h, M_d, K_d, N_d, A_hs, B_hs, C_hs):
+            def sequence(A_h, B_h, C_h, M_d, K_d, N_d, act_d, A_hs, B_hs, C_hs):
                 require(M_d > 0, "M must be positive")
                 require(K_d > 0, "K must be positive")
                 require(N_d > 0, "N must be positive")
@@ -350,6 +300,7 @@ def _build_matmul_design(
                     for col in range(_NCOLS):
                         rtps[row][col][0] = K_d // _TK
                         rtps[row][col][1] = (M_d // _M_ALIGN_NARROW) * (N_d // _TN)
+                        rtps[row][col][2] = act_d if output_bf16 else 0
                         barriers[row][col].set(1)
 
                 A_tiles = (
@@ -371,7 +322,7 @@ def _build_matmul_design(
             B_prods = [f.prod() for f in B_l3l2_fifos]
             C_conses = [f.cons() for f in C_l2l3_fifos]
 
-            def sequence(A_h, B_h, C_h, M_d, K_d, N_d, A_hs, B_hs, C_hs):
+            def sequence(A_h, B_h, C_h, M_d, K_d, N_d, act_d, A_hs, B_hs, C_hs):
                 require(M_d > 0, "M must be positive")
                 require(K_d > 0, "K must be positive")
                 require(N_d > 0, "N must be positive")
@@ -383,6 +334,7 @@ def _build_matmul_design(
                     for col in range(_NCOLS):
                         rtps[row][col][0] = K_d // _TK
                         rtps[row][col][1] = (M_d // _TM) * (N_d // _TN) // _NCORES
+                        rtps[row][col][2] = act_d if output_bf16 else 0
                         barriers[row][col].set(1)
 
                 A_tiles = (
@@ -400,7 +352,7 @@ def _build_matmul_design(
                         A_hs[col].fill(A_h, tap=A_tiles[row * _NROWS + col], wait=True, group=tg)
                         B_hs[col].fill(B_h, tap=B_tiles[col::_NCOLS], wait=True, group=tg)
 
-        rt = Runtime(sequence, [A, B, C, M, K, N, A_prods, B_prods, C_conses])
+        rt = Runtime(sequence, [A, B, C, M, K, N, act_mode, A_prods, B_prods, C_conses])
         return Program(dev, rt, workers=flat_workers).resolve_program()
 
     return _bf16_matmul_design.specialize(
@@ -454,15 +406,16 @@ class NpuMatMulExecutor:
         self._t_a: Any = None
         self._t_b_scratch: Any = None
         self._t_c: Any = None
-        self._insts_cache: dict[tuple[tuple[str, str], int, int, int], np.ndarray] = {}
-        self._insts_bo_cache: dict[tuple[tuple[str, str], int, int, int], tuple[Any, int, Any]] = {}
+        self._insts_cache: dict[tuple[tuple[str, str], int, int, int, int], np.ndarray] = {}
+        self._insts_bo_cache: dict[tuple[tuple[str, str], int, int, int, int], tuple[Any, int, Any]] = {}
         self._a_views: dict[tuple[int, int], Any] = {}
         self._c_views: dict[tuple[int, int], Any] = {}
         self._a_exact_bufs: dict[tuple[int, int], Any] = {}
         self._c_exact_bufs: dict[tuple[int, int], Any] = {}
+        self._mlp_out_exact_bufs: dict[tuple[int, int], Any] = {}
         self._b_views: dict[tuple[int, int], Any] = {}
         self._weight_cache: dict[tuple[int, int, int], tuple[np.ndarray, Any]] = {}
-        self._conv_strip_a_u16: np.ndarray | None = None
+        self._aug_weight_cache: dict[tuple[int, int, int, int], tuple[np.ndarray, np.ndarray, Any]] = {}
         self._conv_strip_out_f32: np.ndarray | None = None
         self._bf16_tmp_f32: np.ndarray | None = None
         self.stats = NpuExecStats()
@@ -492,7 +445,7 @@ class NpuMatMulExecutor:
             output_bf16=self._use_bf16_out,
         )
         # Warmup once on minimal aligned dims to populate _kernel_cache and verify XRT load.
-        self._design(self._t_a, self._t_b_scratch, self._t_c, M=_M_ALIGN, K=_TK, N=_N_ALIGN)
+        self._design(self._t_a, self._t_b_scratch, self._t_c, M=_M_ALIGN, K=_TK, N=_N_ALIGN, act_mode=0)
         self._kernel = next(iter(self._design._kernel_cache.values()))
         self._handle = self._runtime.load(self._kernel)
 
@@ -513,6 +466,7 @@ class NpuMatMulExecutor:
             M=_M_ALIGN_NARROW,
             K=_TK,
             N=_N_ALIGN_NARROW,
+            act_mode=0,
         )
         self._narrow_kernel = next(iter(self._narrow_design._kernel_cache.values()))
         self._narrow_handle = self._runtime.load(self._narrow_kernel)
@@ -554,6 +508,16 @@ class NpuMatMulExecutor:
             self._c_views[key] = v
         return v
 
+    def _get_mlp_out_bo(self, m_pad: int, n_pad: int) -> Any:
+        key = (m_pad, n_pad)
+        v = self._mlp_out_exact_bufs.get(key)
+        if v is None:
+            import aie.iron as iron
+
+            v = iron.zeros((m_pad, n_pad), dtype=self._c_dtype, device="npu")
+            self._mlp_out_exact_bufs[key] = v
+        return v
+
     def _get_b_view(self, k_pad: int, n_pad: int) -> Any:
         key = (k_pad, n_pad)
         v = self._b_views.get(key)
@@ -562,13 +526,14 @@ class NpuMatMulExecutor:
             self._b_views[key] = v
         return v
 
-    def _get_insts(self, is_narrow: bool, m_pad: int, k_pad: int, n_pad: int) -> np.ndarray:
+    def _get_insts(self, is_narrow: bool, m_pad: int, k_pad: int, n_pad: int, act_mode: int = 0) -> np.ndarray:
         variant_key = self._variant_key(is_narrow)
-        key = (variant_key, m_pad, k_pad, n_pad)
+        mode = act_mode if self._use_bf16_out else 0
+        key = (variant_key, m_pad, k_pad, n_pad, mode)
         insts = self._insts_cache.get(key)
         if insts is None:
             kernel = self._narrow_kernel if is_narrow else self._kernel
-            insts = kernel.instructions(M=m_pad, K=k_pad, N=n_pad)
+            insts = kernel.instructions(M=m_pad, K=k_pad, N=n_pad, act_mode=mode)
             self._insts_cache[key] = insts
         return insts
 
@@ -593,7 +558,7 @@ class NpuMatMulExecutor:
     def _dispatch_direct(
         self,
         handle: Any,
-        bo_key: tuple[tuple[str, str], int, int, int],
+        bo_key: tuple[tuple[str, str], int, int, int, int],
         args: list[Any],
         insts: np.ndarray,
     ) -> None:
@@ -657,6 +622,7 @@ class NpuMatMulExecutor:
         n_pad: int,
         args: list[Any],
         insts: np.ndarray,
+        act_mode: int = 0,
     ) -> None:
         from aie.utils.hostruntime.hostruntime import HostRuntimeError
 
@@ -665,7 +631,8 @@ class NpuMatMulExecutor:
             handle = self._reload_handle(is_narrow)
 
         if self._can_direct_dispatch(handle):
-            bo_key = (self._variant_key(is_narrow), m_pad, k_pad, n_pad)
+            mode = act_mode if self._use_bf16_out else 0
+            bo_key = (self._variant_key(is_narrow), m_pad, k_pad, n_pad, mode)
             try:
                 self._dispatch_direct(handle, bo_key, args, insts)
             except (HostRuntimeError, RuntimeError):
@@ -687,13 +654,37 @@ class NpuMatMulExecutor:
             self._bf16_tmp_f32 = buf
         return buf[:needed].reshape(rows, cols)
 
-    def _get_conv_strip_a_u16(self, rows: int, cols: int) -> np.ndarray:
-        needed = rows * cols
-        buf = self._conv_strip_a_u16
-        if buf is None or buf.size < needed:
-            buf = np.empty((needed,), dtype=np.uint16)
-            self._conv_strip_a_u16 = buf
-        return buf[:needed].reshape(rows, cols)
+    @staticmethod
+    def _fill_conv_im2col(
+        x_nchw: np.ndarray,
+        dst_a_2d: Any,
+        *,
+        ksize: int,
+        stride: int,
+        padding: int,
+        zero_tail: bool,
+        y_start: int = 0,
+        y_end: int = -1,
+    ) -> None:
+        if ksize == 3 and stride == 1 and padding == 1:
+            host_ops.im2col_3x3_s1_p1_kykxc_bf16_pad(
+                x_nchw,
+                dst_a_2d,
+                zero_tail=zero_tail,
+                y_start=y_start,
+                y_end=y_end,
+            )
+            return
+        host_ops.im2col_kxk_kykxc_bf16_pad(
+            x_nchw,
+            dst_a_2d,
+            ksize=ksize,
+            stride=stride,
+            padding=padding,
+            zero_tail=zero_tail,
+            y_start=y_start,
+            y_end=y_end,
+        )
 
     def _get_conv_strip_out_f32(self, c_out: int, m_hw: int) -> np.ndarray:
         needed = c_out * m_hw
@@ -744,7 +735,7 @@ class NpuMatMulExecutor:
         c_out: int,
         *,
         bias: np.ndarray | None,
-        apply_relu: bool,
+        apply_relu: bool | int,
     ) -> None:
         if self._use_bf16_out:
             bf16_t_fn = getattr(host_ops, "bf16_unpad_transpose_bias_relu", None)
@@ -790,16 +781,38 @@ class NpuMatMulExecutor:
         self._weight_cache[key] = (b_mat, t_b)
         return t_b
 
-    def prewarm_weight(self, b_mat: np.ndarray) -> None:
+    def _get_weight_aug_tensor(self, b_mat: np.ndarray, bias: np.ndarray, k_pad: int, n_pad: int) -> Any:
+        import aie.iron as iron
+
+        key = (id(b_mat), id(bias), k_pad, n_pad)
+        cached = self._aug_weight_cache.get(key)
+        if cached is not None:
+            cached_b, cached_bias, t_b = cached
+            if cached_b is b_mat and cached_bias is bias:
+                return t_b
+
+        k, n = b_mat.shape
+        b_pad = np.zeros((k_pad, n_pad), dtype=bfloat16)
+        b_pad[:k, :n] = b_mat.astype(bfloat16)
+        b_pad[k, :n] = bias.reshape(-1)[:n].astype(bfloat16)
+        t_b = iron.tensor(b_pad.reshape(-1), device="npu")
+        self._aug_weight_cache[key] = (b_mat, bias, t_b)
+        return t_b
+
+    def prewarm_weight(self, b_mat: np.ndarray, *, bias: np.ndarray | None = None) -> None:
         """Pre-convert and upload a persistent float32 (K, N) weight matrix onto NPU device memory."""
         k, n = b_mat.shape
         is_narrow = self._allow_narrow and (n <= _NARROW_N_THRESHOLD)
         n_align = _N_ALIGN_NARROW if is_narrow else _N_ALIGN
-        k_pad = _align_up(k, _TK)
+        k_req = (k + 1) if bias is not None else k
+        k_pad = _align_up(k_req, _TK)
         n_pad = _align_up(n, n_align)
         if k_pad * n_pad > _MAX_B_ELEMS:
             return
-        self._get_weight_tensor(b_mat, k_pad, n_pad)
+        if bias is not None:
+            self._get_weight_aug_tensor(b_mat, bias, k_pad, n_pad)
+        else:
+            self._get_weight_tensor(b_mat, k_pad, n_pad)
 
     def matmul(
         self,
@@ -825,10 +838,12 @@ class NpuMatMulExecutor:
         if k != bk:
             raise ValueError(f"Inner dimensions mismatch: a={a.shape} (transpose_a={transpose_a}), b={b.shape}")
 
-        if activation not in (None, "gelu", "relu"):
-            raise ValueError(f"Unsupported activation {activation!r}; expected None, 'gelu', or 'relu'")
+        if activation not in (None, "gelu", "relu", "relu6"):
+            raise ValueError(f"Unsupported activation {activation!r}; expected None, 'gelu', 'relu', or 'relu6'")
         apply_gelu = activation == "gelu"
+        apply_relu6 = activation == "relu6"
         apply_relu = activation == "relu"
+        relu_code = 2 if apply_relu6 else (1 if apply_relu else 0)
 
         if out_nchw_hw is not None:
             oh, ow = out_nchw_hw
@@ -864,7 +879,9 @@ class NpuMatMulExecutor:
                 y = y + bias_1d
             if apply_gelu:
                 return host_ops.gelu_inplace(np.array(y, dtype=np.float32, copy=True))
-            if apply_relu:
+            if apply_relu6:
+                y = np.clip(y, np.float32(0.0), np.float32(6.0))
+            elif apply_relu:
                 y = np.maximum(y, np.float32(0.0))
             if out_nchw_hw is not None:
                 return np.ascontiguousarray(y.T.reshape(1, n, out_nchw_hw[0], out_nchw_hw[1]), dtype=np.float32)
@@ -892,6 +909,18 @@ class NpuMatMulExecutor:
         self.stats.host_copy_s += time.perf_counter() - t0_prep
 
         use_fast_bf16 = a.dtype == np.float32
+        npu_act_mode = 0
+        host_gelu = apply_gelu
+        host_relu = apply_relu
+        host_relu_nchw: int = relu_code
+        if self._use_bf16_out and bias_1d is None:
+            if apply_gelu:
+                npu_act_mode = 2
+                host_gelu = False
+            elif apply_relu:
+                npu_act_mode = 3
+                host_relu = False
+                host_relu_nchw = 0
         row = 0
         while row < m:
             rem = m - row
@@ -904,7 +933,7 @@ class NpuMatMulExecutor:
                     self._ensure_narrow_initialized()
                 else:
                     self._ensure_initialized()
-                insts = self._get_insts(is_narrow, m_pad, k_pad, n_pad)
+                insts = self._get_insts(is_narrow, m_pad, k_pad, n_pad, act_mode=npu_act_mode)
                 a_view = self._get_a_view(m_pad, k_pad)
                 c_view_t = self._get_c_view(m_pad, n_pad)
 
@@ -934,7 +963,15 @@ class NpuMatMulExecutor:
                 self.stats.host_copy_s += time.perf_counter() - t0
 
                 t1 = time.perf_counter()
-                self._run_kernel(is_narrow, m_pad, k_pad, n_pad, [a_view, t_b, c_view_t], insts)
+                self._run_kernel(
+                    is_narrow,
+                    m_pad,
+                    k_pad,
+                    n_pad,
+                    [a_view, t_b, c_view_t],
+                    insts,
+                    act_mode=npu_act_mode,
+                )
                 self.stats.npu_wall_s += time.perf_counter() - t1
                 self.stats.dispatches += 1
 
@@ -947,7 +984,7 @@ class NpuMatMulExecutor:
                         chunk_m,
                         n,
                         bias=bias_1d,
-                        apply_relu=apply_relu,
+                        apply_relu=host_relu_nchw,
                     )
                 else:
                     self._write_c_rowmajor(
@@ -956,12 +993,14 @@ class NpuMatMulExecutor:
                         chunk_m,
                         n,
                         bias=bias_1d,
-                        apply_gelu=apply_gelu,
-                        apply_relu=apply_relu,
+                        apply_gelu=host_gelu,
+                        apply_relu=host_relu,
                     )
                 self.stats.host_copy_s += time.perf_counter() - t2
 
             row += chunk_m
+        if apply_relu6 and not single_chunk_nchw:
+            np.clip(out, np.float32(0.0), np.float32(6.0), out=out)
         if out_nchw_hw is not None and not single_chunk_nchw:
             return np.ascontiguousarray(out.T.reshape(1, n, out_nchw_hw[0], out_nchw_hw[1]), dtype=np.float32)
         return out
@@ -976,6 +1015,7 @@ class NpuMatMulExecutor:
         m_pad: int | None = None,
         k_pad: int | None = None,
         out_bo: Any | None = None,
+        act_mode: int = 0,
     ) -> tuple[Any, int, int, int]:
         """Compute (M, K) @ (K, N) directly from an NPU bfloat16 BO into an NPU bfloat16 BO (zero host copy)."""
         if not self._use_bf16_out:
@@ -1004,7 +1044,7 @@ class NpuMatMulExecutor:
                 self._ensure_narrow_initialized()
             else:
                 self._ensure_initialized()
-            insts = self._get_insts(is_narrow, mp, kp, np_)
+            insts = self._get_insts(is_narrow, mp, kp, np_, act_mode=act_mode)
             a_view = a_bo.subview(0, (mp, kp)) if hasattr(a_bo, "subview") and a_bo.shape != (mp, kp) else a_bo
             if out_bo is None:
                 c_view_t = self._get_c_view(mp, np_)
@@ -1012,10 +1052,110 @@ class NpuMatMulExecutor:
                 c_view_t = out_bo.subview(0, (mp, np_)) if hasattr(out_bo, "subview") and out_bo.shape != (mp, np_) else out_bo
 
             t1 = time.perf_counter()
-            self._run_kernel(is_narrow, mp, kp, np_, [a_view, t_b, c_view_t], insts)
+            self._run_kernel(
+                is_narrow,
+                mp,
+                kp,
+                np_,
+                [a_view, t_b, c_view_t],
+                insts,
+                act_mode=act_mode,
+            )
             self.stats.npu_wall_s += time.perf_counter() - t1
             self.stats.dispatches += 1
         return c_view_t, mp, np_, n
+
+    def matmul_mlp_gelu(
+        self,
+        x: np.ndarray,
+        fc1_w: np.ndarray,
+        fc1_b: np.ndarray,
+        fc2_w: np.ndarray,
+        fc2_b: np.ndarray,
+    ) -> np.ndarray:
+        """Compute GELU(x @ fc1_w + fc1_b) @ fc2_w + fc2_b with in-L1 GELU and zero host intermediate copy."""
+        m, k1 = x.shape
+        bk1, h = fc1_w.shape
+        bh, k2 = fc2_w.shape
+        if bk1 != k1 or bh != h:
+            raise ValueError(f"MLP shape mismatch: x={x.shape}, fc1_w={fc1_w.shape}, fc2_w={fc2_w.shape}")
+
+        if not self._use_bf16_out:
+            hid = self.matmul(x, fc1_w, bias=fc1_b, activation="gelu", cache_b=True)
+            return self.matmul(hid, fc2_w, bias=fc2_b, cache_b=True)
+
+        is_narrow_1 = self._allow_narrow and (h <= _NARROW_N_THRESHOLD) and (m > 384)
+        is_narrow_2 = self._allow_narrow and (k2 <= _NARROW_N_THRESHOLD) and (m > 384)
+        m_align = _M_ALIGN_NARROW if (is_narrow_1 or is_narrow_2) else _M_ALIGN
+        m_pad = _align_up(m, m_align)
+        k1_pad = _align_up(k1 + 1, _TK)
+        h_pad = _align_up(h, _TK if is_narrow_1 else _N_ALIGN)
+        k2_pad = _align_up(k2, _N_ALIGN_NARROW if is_narrow_2 else _N_ALIGN)
+
+        if (
+            (k1 % _TK == 0 and m * h < 450_000)
+            or m_pad * k1_pad > _MAX_A_ELEMS
+            or k1_pad * h_pad > _MAX_B_ELEMS
+            or m_pad * h_pad > _MAX_A_ELEMS
+            or m_pad * h_pad > _MAX_C_ELEMS
+            or h_pad * k2_pad > _MAX_B_ELEMS
+            or m_pad * k2_pad > _MAX_C_ELEMS
+        ):
+            hid = self.matmul(x, fc1_w, bias=fc1_b, activation="gelu", cache_b=True)
+            return self.matmul(hid, fc2_w, bias=fc2_b, cache_b=True)
+
+        fc2_b_1d = (
+            fc2_b
+            if (fc2_b.ndim == 1 and fc2_b.dtype == np.float32 and fc2_b.flags["C_CONTIGUOUS"])
+            else np.ascontiguousarray(fc2_b.reshape(-1), dtype=np.float32)
+        )
+
+        t0_prep = time.perf_counter()
+        t_b1 = self._get_weight_aug_tensor(fc1_w, fc1_b, k1_pad, h_pad)
+        t_b2 = self._get_weight_tensor(fc2_w, h_pad, k2_pad)
+        self.stats.host_copy_s += time.perf_counter() - t0_prep
+
+        x_c = np.ascontiguousarray(x, dtype=np.float32) if x.dtype != np.float32 or not x.flags["C_CONTIGUOUS"] else x
+        out = np.empty((m, k2), dtype=np.float32)
+
+        wait_for_npu_render_priority()
+        with NPU_DISPATCH_LOCK:
+            if is_narrow_1 or is_narrow_2:
+                self._ensure_narrow_initialized()
+            if not is_narrow_1 or not is_narrow_2:
+                self._ensure_initialized()
+            insts1 = self._get_insts(is_narrow_1, m_pad, k1_pad, h_pad, act_mode=2)
+            insts2 = self._get_insts(is_narrow_2, m_pad, h_pad, k2_pad, act_mode=0)
+            a_view = self._get_a_view(m_pad, k1_pad)
+            hid_bo = self._get_c_view(m_pad, h_pad)
+            out_bo = self._get_mlp_out_bo(m_pad, k2_pad)
+
+            t0 = time.perf_counter()
+            with a_view.overwrite() as dst_a_2d:
+                host_ops.f32_to_bf16_pad(x_c, dst_a_2d, m, k1, zero_tail=True)
+                dst_a_2d.view(np.uint16)[:m, k1] = 0x3F80
+            self.stats.host_copy_s += time.perf_counter() - t0
+
+            t1 = time.perf_counter()
+            self._run_kernel(is_narrow_1, m_pad, k1_pad, h_pad, [a_view, t_b1, hid_bo], insts1, act_mode=2)
+            self._run_kernel(is_narrow_2, m_pad, h_pad, k2_pad, [hid_bo, t_b2, out_bo], insts2, act_mode=0)
+            self.stats.npu_wall_s += time.perf_counter() - t1
+            self.stats.dispatches += 2
+
+            t2 = time.perf_counter()
+            c_view = out_bo.numpy()
+            self._write_c_rowmajor(
+                c_view,
+                out,
+                m,
+                k2,
+                bias=fc2_b_1d,
+                apply_gelu=False,
+                apply_relu=False,
+            )
+            self.stats.host_copy_s += time.perf_counter() - t2
+
+        return out
 
     def _conv2d_nchw(
         self,
@@ -1027,7 +1167,7 @@ class NpuMatMulExecutor:
         stride: int,
         padding: int,
         bias: np.ndarray | None = None,
-        apply_relu: bool = False,
+        apply_relu: bool | int = False,
     ) -> np.ndarray:
         """Compute Conv2d on NPU1 using (ky, kx, C_in) packed patches directly."""
         _, c_in, h, w = x_nchw.shape
@@ -1038,6 +1178,9 @@ class NpuMatMulExecutor:
         bk, n = w_kykxc_cout.shape
         if bk != k:
             raise ValueError(f"Weight inner dim {bk} != {ksize}*{ksize}*c_in={k}")
+
+        relu_code = 2 if apply_relu == 2 else (1 if apply_relu else 0)
+        act_name = "relu6" if relu_code == 2 else ("relu" if relu_code == 1 else None)
 
         is_narrow = self._allow_narrow and (n <= _NARROW_N_THRESHOLD) and (m > 384)
         m_align = _M_ALIGN_NARROW if is_narrow else _M_ALIGN
@@ -1055,7 +1198,7 @@ class NpuMatMulExecutor:
                     cols,
                     w_ck_cout,
                     bias=bias,
-                    activation="relu" if apply_relu else None,
+                    activation=act_name,
                     cache_b=True,
                     transpose_a=True,
                     out_nchw_hw=(oh, ow),
@@ -1074,7 +1217,7 @@ class NpuMatMulExecutor:
                 patches_f32,
                 w_kykxc_cout,
                 bias=bias,
-                activation="relu" if apply_relu else None,
+                activation=act_name,
                 cache_b=True,
                 transpose_a=False,
                 out_nchw_hw=(oh, ow),
@@ -1082,10 +1225,14 @@ class NpuMatMulExecutor:
 
         bias_1d = None if bias is None else np.ascontiguousarray(bias.reshape(-1), dtype=np.float32)
         out = np.empty((1, n, oh, ow), dtype=np.float32)
+        x_c = np.ascontiguousarray(x_nchw, dtype=np.float32) if x_nchw.dtype != np.float32 or not x_nchw.flags["C_CONTIGUOUS"] else x_nchw
 
         t0_prep = time.perf_counter()
         t_b = self._get_weight_tensor(w_kykxc_cout, k_pad, n_pad)
         self.stats.host_copy_s += time.perf_counter() - t0_prep
+
+        npu_act_mode = 3 if (self._use_bf16_out and bias_1d is None and relu_code == 1) else 0
+        host_relu = 0 if npu_act_mode == 3 else relu_code
 
         if m <= max_chunk_m:
             m_pad = _align_up(m, m_align)
@@ -1095,31 +1242,32 @@ class NpuMatMulExecutor:
                     self._ensure_narrow_initialized()
                 else:
                     self._ensure_initialized()
-                insts = self._get_insts(is_narrow, m_pad, k_pad, n_pad)
+                insts = self._get_insts(is_narrow, m_pad, k_pad, n_pad, act_mode=npu_act_mode)
                 a_view = self._get_a_view(m_pad, k_pad)
                 c_view_t = self._get_c_view(m_pad, n_pad)
 
                 t0 = time.perf_counter()
                 with a_view.overwrite() as dst_a_2d:
-                    if ksize == 3 and stride == 1 and padding == 1:
-                        host_ops.im2col_3x3_s1_p1_kykxc_bf16_pad(
-                            x_nchw,
-                            dst_a_2d,
-                            zero_tail=(m_pad > m),
-                        )
-                    else:
-                        _im2col_kxk_kykxc_bf16_pad(
-                            x_nchw,
-                            dst_a_2d,
-                            ksize=ksize,
-                            stride=stride,
-                            padding=padding,
-                            zero_tail=(m_pad > m),
-                        )
+                    self._fill_conv_im2col(
+                        x_c,
+                        dst_a_2d,
+                        ksize=ksize,
+                        stride=stride,
+                        padding=padding,
+                        zero_tail=(m_pad > m),
+                    )
                 self.stats.host_copy_s += time.perf_counter() - t0
 
                 t1 = time.perf_counter()
-                self._run_kernel(is_narrow, m_pad, k_pad, n_pad, [a_view, t_b, c_view_t], insts)
+                self._run_kernel(
+                    is_narrow,
+                    m_pad,
+                    k_pad,
+                    n_pad,
+                    [a_view, t_b, c_view_t],
+                    insts,
+                    act_mode=npu_act_mode,
+                )
                 self.stats.npu_wall_s += time.perf_counter() - t1
                 self.stats.dispatches += 1
 
@@ -1131,23 +1279,18 @@ class NpuMatMulExecutor:
                     m,
                     n,
                     bias=bias_1d,
-                    apply_relu=apply_relu,
+                    apply_relu=host_relu,
                 )
                 self.stats.host_copy_s += time.perf_counter() - t2
             return out
 
-        # Spatial row-chunking for large stride=1 feature maps: preserve exact top/bottom halo.
+        # Spatial row-chunking for large stride=1 feature maps: direct strip im2col without halo re-copy.
         y0 = 0
         while y0 < oh:
             y1 = min(oh, y0 + rows_per_chunk)
             strip_h = y1 - y0
             chunk_m = strip_h * ow
             m_pad = _align_up(chunk_m, m_align)
-            top_halo = min(padding, y0)
-            bot_halo = min(padding, oh - y1)
-            halo_h = strip_h + top_halo + bot_halo
-            halo_m = halo_h * ow
-            x_halo = np.ascontiguousarray(x_nchw[:, :, y0 - top_halo : y1 + bot_halo, :], dtype=np.float32)
 
             wait_for_npu_render_priority()
             with NPU_DISPATCH_LOCK:
@@ -1155,38 +1298,34 @@ class NpuMatMulExecutor:
                     self._ensure_narrow_initialized()
                 else:
                     self._ensure_initialized()
-                insts = self._get_insts(is_narrow, m_pad, k_pad, n_pad)
+                insts = self._get_insts(is_narrow, m_pad, k_pad, n_pad, act_mode=npu_act_mode)
                 a_view = self._get_a_view(m_pad, k_pad)
                 c_view_t = self._get_c_view(m_pad, n_pad)
 
                 t0 = time.perf_counter()
                 with a_view.overwrite() as dst_a_2d:
-                    dst_u16 = dst_a_2d.view(np.uint16)
-                    direct_to_dst = top_halo == 0 and halo_m <= m_pad
-                    target_u16 = dst_u16 if direct_to_dst else self._get_conv_strip_a_u16(halo_m, k_pad)
-                    if ksize == 3 and stride == 1 and padding == 1:
-                        host_ops.im2col_3x3_s1_p1_kykxc_bf16_pad(
-                            x_halo,
-                            target_u16,
-                            zero_tail=False,
-                        )
-                    else:
-                        _im2col_kxk_kykxc_bf16_pad(
-                            x_halo,
-                            target_u16,
-                            ksize=ksize,
-                            stride=1,
-                            padding=padding,
-                            zero_tail=False,
-                        )
-                    if not direct_to_dst:
-                        np.copyto(dst_u16[:chunk_m], target_u16[top_halo * ow : top_halo * ow + chunk_m])
-                    if m_pad > chunk_m:
-                        dst_u16[chunk_m:] = 0
+                    self._fill_conv_im2col(
+                        x_c,
+                        dst_a_2d,
+                        ksize=ksize,
+                        stride=1,
+                        padding=padding,
+                        zero_tail=(m_pad > chunk_m),
+                        y_start=y0,
+                        y_end=y1,
+                    )
                 self.stats.host_copy_s += time.perf_counter() - t0
 
                 t1 = time.perf_counter()
-                self._run_kernel(is_narrow, m_pad, k_pad, n_pad, [a_view, t_b, c_view_t], insts)
+                self._run_kernel(
+                    is_narrow,
+                    m_pad,
+                    k_pad,
+                    n_pad,
+                    [a_view, t_b, c_view_t],
+                    insts,
+                    act_mode=npu_act_mode,
+                )
                 self.stats.npu_wall_s += time.perf_counter() - t1
                 self.stats.dispatches += 1
 
@@ -1199,7 +1338,7 @@ class NpuMatMulExecutor:
                     chunk_m,
                     n,
                     bias=bias_1d,
-                    apply_relu=apply_relu,
+                    apply_relu=host_relu,
                 )
                 out[0, :, y0:y1, :] = strip_out.reshape(n, strip_h, ow)
                 self.stats.host_copy_s += time.perf_counter() - t2
@@ -1214,16 +1353,17 @@ class NpuMatMulExecutor:
         w_ck_cout: np.ndarray,
         *,
         bias: np.ndarray | None = None,
-        apply_relu: bool = False,
+        apply_relu: bool | int = False,
     ) -> np.ndarray:
         """Compute 1x1 stride=1 pad=0 Conv2d on NPU1 without im2col."""
         _, c_in, h, w = x_nchw.shape
         x_2d = np.ascontiguousarray(x_nchw, dtype=np.float32).reshape(c_in, h * w)
+        act_name = "relu6" if apply_relu == 2 else ("relu" if apply_relu else None)
         return self.matmul(
             x_2d,
             w_ck_cout,
             bias=bias,
-            activation="relu" if apply_relu else None,
+            activation=act_name,
             cache_b=True,
             transpose_a=True,
             out_nchw_hw=(h, w),
@@ -1236,7 +1376,7 @@ class NpuMatMulExecutor:
         w_ck_cout: np.ndarray,
         *,
         bias: np.ndarray | None = None,
-        apply_relu: bool = False,
+        apply_relu: bool | int = False,
     ) -> np.ndarray:
         """Compute 3x3 stride=1 pad=1 Conv2d on NPU1 using (ky, kx, C_in) packed patches directly."""
         return self._conv2d_nchw(
@@ -1257,7 +1397,7 @@ class NpuMatMulExecutor:
         w_ck_cout: np.ndarray,
         *,
         bias: np.ndarray | None = None,
-        apply_relu: bool = False,
+        apply_relu: bool | int = False,
     ) -> np.ndarray:
         """Compute 5x5 stride=1 pad=2 Conv2d on NPU1 using (ky, kx, C_in) packed patches directly."""
         return self._conv2d_nchw(
@@ -1278,7 +1418,7 @@ class NpuMatMulExecutor:
         w_ck_cout: np.ndarray,
         *,
         bias: np.ndarray | None = None,
-        apply_relu: bool = False,
+        apply_relu: bool | int = False,
     ) -> np.ndarray:
         """Compute 3x3 stride=2 pad=1 Conv2d on NPU1 using (ky, kx, C_in) packed patches directly."""
         return self._conv2d_nchw(
@@ -1294,14 +1434,15 @@ class NpuMatMulExecutor:
 
     def close(self) -> None:
         self._weight_cache.clear()
+        self._aug_weight_cache.clear()
         self._insts_bo_cache.clear()
         self._insts_cache.clear()
         self._a_exact_bufs.clear()
         self._c_exact_bufs.clear()
+        self._mlp_out_exact_bufs.clear()
         self._a_views.clear()
         self._c_views.clear()
         self._b_views.clear()
-        self._conv_strip_a_u16 = None
         self._conv_strip_out_f32 = None
         self._bf16_tmp_f32 = None
         self._t_a = None

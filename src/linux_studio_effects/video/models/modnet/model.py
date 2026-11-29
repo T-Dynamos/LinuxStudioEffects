@@ -132,7 +132,12 @@ class ModnetModel:
 
         y: np.ndarray | None = None
         if self._npu_mm is not None and c_out >= 16:
-            use_relu = (cw.relu_mode == "relu") and (not cw.has_inorm)
+            use_relu = 0
+            if not cw.has_inorm:
+                if cw.relu_mode == "relu6":
+                    use_relu = 2
+                elif cw.relu_mode == "relu":
+                    use_relu = 1
             if cw.kh == 1 and cw.kw == 1 and cw.stride == 1 and cw.padding == 0:
                 if c_in >= 16 and m >= 32 and flops >= 500_000:
                     y = self._npu_mm.conv2d_1x1_nchw(
@@ -167,8 +172,6 @@ class ModnetModel:
                     eps=self.config.norm_eps,
                     apply_relu=(cw.relu_mode == "relu"),
                 )
-            if cw.relu_mode == "relu6":
-                return np.clip(y, np.float32(0.0), np.float32(6.0))
             return y
 
         if cw.has_inorm:

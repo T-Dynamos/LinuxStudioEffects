@@ -319,6 +319,39 @@ def _load_c_lib() -> ctypes.CDLL | None:
     ]
     lib.im2col_3x3_s1_p1_kykxc_bf16_pad.restype = ctypes.c_int
 
+    lib.im2col_3x3_s1_p1_kykxc_bf16_pad_strip.argtypes = [
+        _C_FLOAT_PTR,
+        _C_U16_PTR,
+        ctypes.c_int64,
+        ctypes.c_int64,
+        ctypes.c_int64,
+        ctypes.c_int64,
+        ctypes.c_int64,
+        ctypes.c_int64,
+        ctypes.c_int64,
+        ctypes.c_int64,
+        ctypes.c_int,
+    ]
+    lib.im2col_3x3_s1_p1_kykxc_bf16_pad_strip.restype = ctypes.c_int
+
+    lib.im2col_kxk_kykxc_bf16_pad.argtypes = [
+        _C_FLOAT_PTR,
+        _C_U16_PTR,
+        ctypes.c_int64,
+        ctypes.c_int64,
+        ctypes.c_int64,
+        ctypes.c_int64,
+        ctypes.c_int64,
+        ctypes.c_int64,
+        ctypes.c_int64,
+        ctypes.c_int64,
+        ctypes.c_int64,
+        ctypes.c_int64,
+        ctypes.c_int64,
+        ctypes.c_int,
+    ]
+    lib.im2col_kxk_kykxc_bf16_pad.restype = ctypes.c_int
+
     lib.gaussian5_hw4_f32.argtypes = [
         _C_FLOAT_PTR,
         _C_FLOAT_PTR,
@@ -674,6 +707,12 @@ def f32_transpose_to_bf16_pad(
         dst[src_cols:, :] = 0
 
 
+def _relu_code(apply_relu: bool | int) -> int:
+    if apply_relu == 2:
+        return 2
+    return 1 if apply_relu else 0
+
+
 def f32_unpad_transpose_bias_relu(
     src_f32: np.ndarray,
     dst_c_hw: np.ndarray,
@@ -681,12 +720,13 @@ def f32_unpad_transpose_bias_relu(
     c_out: int,
     *,
     bias: np.ndarray | None = None,
-    apply_relu: bool = False,
+    apply_relu: bool | int = False,
 ) -> None:
-    """Transpose (M, C_out) float32 NPU output into contiguous (C_out, M) with optional bias and ReLU."""
+    """Transpose (M, C_out) float32 NPU output into contiguous (C_out, M) with optional bias and ReLU/ReLU6."""
     if dst_c_hw.dtype != np.float32 or not dst_c_hw.flags["C_CONTIGUOUS"] or dst_c_hw.size != c_out * m_hw:
         raise ValueError("dst_c_hw must be C-contiguous float32 matching (c_out, m_hw)")
 
+    relu_code = _relu_code(apply_relu)
     if _LIB is not None and dst_c_hw.flags["WRITEABLE"] and src_f32.strides[1] == 4:
         b_c = np.ascontiguousarray(bias, dtype=np.float32) if bias is not None else None
         _LIB.f32_unpad_transpose_bias_relu(
@@ -696,15 +736,17 @@ def f32_unpad_transpose_bias_relu(
             _ptr_f32(b_c) if b_c is not None else ctypes.cast(0, _C_FLOAT_PTR),
             m_hw,
             c_out,
-            1 if apply_relu else 0,
+            relu_code,
         )
         return
 
     sub = src_f32[:m_hw, :c_out]
     if bias is not None:
         sub = sub + bias[:c_out]
-    if apply_relu:
+    if relu_code == 1:
         sub = np.maximum(sub, np.float32(0.0))
+    elif relu_code == 2:
+        sub = np.clip(sub, np.float32(0.0), np.float32(6.0))
     np.copyto(dst_c_hw.reshape(c_out, m_hw), sub.T)
 
 
@@ -715,13 +757,14 @@ def bf16_unpad_transpose_bias_relu(
     c_out: int,
     *,
     bias: np.ndarray | None = None,
-    apply_relu: bool = False,
+    apply_relu: bool | int = False,
 ) -> None:
     """Convert and transpose (M, C_out) bfloat16 uint16 NPU output into contiguous (C_out, M) float32."""
     src = src_u16.view(np.uint16) if src_u16.dtype != np.uint16 else src_u16
     if dst_c_hw.dtype != np.float32 or not dst_c_hw.flags["C_CONTIGUOUS"] or dst_c_hw.size != c_out * m_hw:
         raise ValueError("dst_c_hw must be C-contiguous float32 matching (c_out, m_hw)")
 
+    relu_code = _relu_code(apply_relu)
     if _LIB is not None and dst_c_hw.flags["WRITEABLE"] and src.strides[1] == 2 and src.strides[0] % 2 == 0:
         b_c = np.ascontiguousarray(bias, dtype=np.float32) if bias is not None else None
         _LIB.bf16_unpad_transpose_bias_relu(
@@ -731,15 +774,17 @@ def bf16_unpad_transpose_bias_relu(
             _ptr_f32(b_c) if b_c is not None else ctypes.cast(0, _C_FLOAT_PTR),
             m_hw,
             c_out,
-            1 if apply_relu else 0,
+            relu_code,
         )
         return
 
     sub = (src[:m_hw, :c_out].astype(np.uint32) << np.uint32(16)).view(np.float32)
     if bias is not None:
         sub = sub + bias[:c_out]
-    if apply_relu:
+    if relu_code == 1:
         sub = np.maximum(sub, np.float32(0.0))
+    elif relu_code == 2:
+        sub = np.clip(sub, np.float32(0.0), np.float32(6.0))
     np.copyto(dst_c_hw.reshape(c_out, m_hw), sub.T)
 
 
@@ -747,21 +792,96 @@ def im2col_3x3_s1_p1_kykxc_bf16_pad(
     x_nchw: np.ndarray,
     dst_u16: np.ndarray,
     zero_tail: bool = True,
+    *,
+    y_start: int = 0,
+    y_end: int = -1,
 ) -> None:
-    """Pack (1, C_in, H, W) float32 directly into (H*W, 9*C_in) padded bf16 uint16 in (ky, kx, C_in) order."""
+    """Pack (1, C_in, H, W) float32 directly into ((y_end-y_start)*W, 9*C_in) padded bf16 uint16 in (ky, kx, C_in) order."""
     if x_nchw.ndim != 4 or x_nchw.shape[0] != 1:
         raise ValueError(f"Expected (1, C, H, W) tensor, got {x_nchw.shape}")
     _, c_in, h, w = x_nchw.shape
+    oy0 = max(0, int(y_start))
+    oy1 = h if y_end < 0 else min(h, int(y_end))
     dst = dst_u16.view(np.uint16) if dst_u16.dtype != np.uint16 else dst_u16
     dst_rows, dst_cols = dst.shape
-    hw = h * w
+    hw = (oy1 - oy0) * w
     k_elems = 9 * c_in
     if hw > dst_rows or k_elems > dst_cols:
         raise ValueError(f"Destination {dst.shape} smaller than ({hw}, {k_elems})")
 
     x_c = np.ascontiguousarray(x_nchw, dtype=np.float32)
     if _LIB is not None and dst.flags["WRITEABLE"] and dst.strides[1] == 2 and dst.strides[0] % 2 == 0:
-        rc = _LIB.im2col_3x3_s1_p1_kykxc_bf16_pad(
+        if oy0 == 0 and oy1 == h:
+            rc = _LIB.im2col_3x3_s1_p1_kykxc_bf16_pad(
+                _ptr_f32(x_c),
+                _ptr_u16(dst),
+                dst.strides[0] // 2,
+                dst_rows,
+                dst_cols,
+                c_in,
+                h,
+                w,
+                1 if zero_tail else 0,
+            )
+        else:
+            rc = _LIB.im2col_3x3_s1_p1_kykxc_bf16_pad_strip(
+                _ptr_f32(x_c),
+                _ptr_u16(dst),
+                dst.strides[0] // 2,
+                dst_rows,
+                dst_cols,
+                c_in,
+                h,
+                w,
+                oy0,
+                oy1,
+                1 if zero_tail else 0,
+            )
+        if rc == 0:
+            return
+
+    x_pad = np.pad(x_c[0], ((0, 0), (1, 1), (1, 1)), mode="constant")
+    hwc_pad = np.transpose(x_pad, (1, 2, 0))
+    patches = np.empty((hw, k_elems), dtype=np.float32)
+    strip_h = oy1 - oy0
+    for ky in range(3):
+        for kx in range(3):
+            sl = hwc_pad[oy0 + ky : oy0 + ky + strip_h, kx : kx + w, :].reshape(hw, c_in)
+            off = (ky * 3 + kx) * c_in
+            patches[:, off : off + c_in] = sl
+    f32_to_bf16_pad(patches, dst, hw, k_elems, zero_tail=zero_tail)
+
+
+def im2col_kxk_kykxc_bf16_pad(
+    x_nchw: np.ndarray,
+    dst_u16: np.ndarray,
+    *,
+    ksize: int,
+    stride: int,
+    padding: int,
+    zero_tail: bool = True,
+    y_start: int = 0,
+    y_end: int = -1,
+) -> None:
+    """Pack (1, C_in, H, W) float32 directly into (oh*ow, k*k*C_in) padded bf16 uint16 in (ky, kx, C_in) order."""
+    if x_nchw.ndim != 4 or x_nchw.shape[0] != 1:
+        raise ValueError(f"Expected (1, C, H, W) tensor, got {x_nchw.shape}")
+    _, c_in, h, w = x_nchw.shape
+    oh = (h + 2 * padding - ksize) // stride + 1
+    ow = (w + 2 * padding - ksize) // stride + 1
+    oy0 = max(0, int(y_start))
+    oy1 = oh if y_end < 0 else min(oh, int(y_end))
+    strip_h = oy1 - oy0
+    hw_out = strip_h * ow
+    k_elems = ksize * ksize * c_in
+    dst = dst_u16.view(np.uint16) if dst_u16.dtype != np.uint16 else dst_u16
+    dst_rows, dst_cols = dst.shape
+    if hw_out > dst_rows or k_elems > dst_cols:
+        raise ValueError(f"Destination {dst.shape} smaller than ({hw_out}, {k_elems})")
+
+    x_c = np.ascontiguousarray(x_nchw, dtype=np.float32)
+    if _LIB is not None and dst.flags["WRITEABLE"] and dst.strides[1] == 2 and dst.strides[0] % 2 == 0:
+        rc = _LIB.im2col_kxk_kykxc_bf16_pad(
             _ptr_f32(x_c),
             _ptr_u16(dst),
             dst.strides[0] // 2,
@@ -770,20 +890,28 @@ def im2col_3x3_s1_p1_kykxc_bf16_pad(
             c_in,
             h,
             w,
+            ksize,
+            stride,
+            padding,
+            oy0,
+            oy1,
             1 if zero_tail else 0,
         )
         if rc == 0:
             return
 
-    x_pad = np.pad(x_c[0], ((0, 0), (1, 1), (1, 1)), mode="constant")
-    hwc_pad = np.transpose(x_pad, (1, 2, 0))
-    patches = np.empty((hw, k_elems), dtype=np.float32)
-    for ky in range(3):
-        for kx in range(3):
-            sl = hwc_pad[ky : ky + h, kx : kx + w, :].reshape(hw, c_in)
-            off = (ky * 3 + kx) * c_in
-            patches[:, off : off + c_in] = sl
-    f32_to_bf16_pad(patches, dst, hw, k_elems, zero_tail=zero_tail)
+    hwc_pad = np.zeros((h + 2 * padding, w + 2 * padding, c_in), dtype=np.float32)
+    hwc_pad[padding : padding + h, padding : padding + w, :] = x_c[0].transpose(1, 2, 0)
+    patches = np.empty((hw_out, k_elems), dtype=np.float32)
+    out_5d = patches.reshape(strip_h, ow, ksize, ksize, c_in)
+    y_base = oy0 * stride
+    y_stop = oy1 * stride
+    x_stop = ow * stride
+    for ky in range(ksize):
+        ys = slice(ky + y_base, ky + y_stop, stride)
+        for kx in range(ksize):
+            out_5d[:, :, ky, kx, :] = hwc_pad[ys, kx : kx + x_stop : stride, :]
+    f32_to_bf16_pad(patches, dst, hw_out, k_elems, zero_tail=zero_tail)
 
 
 def temporal_attn_roll(

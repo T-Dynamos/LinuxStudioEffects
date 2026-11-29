@@ -1662,12 +1662,13 @@ typedef struct {
     int64_t hw;
     int64_t k_elems;
     int64_t k_tail_elems;
+    int64_t oy_base;
 } im2col_kykxc_bf16_ctx_t;
 
 static __thread uint16_t *g_im2col_ring_buf = NULL;
 static __thread size_t g_im2col_ring_cap = 0;
 
-static void im2col_kykxc_bf16_worker(int64_t y_start, int64_t y_end, void *arg) {
+static void im2col_kykxc_bf16_worker(int64_t rel_start, int64_t rel_end, void *arg) {
     const im2col_kykxc_bf16_ctx_t *ctx = (const im2col_kykxc_bf16_ctx_t *)arg;
     const float *x_nchw = ctx->x_nchw;
     uint16_t *dst_mk = ctx->dst_mk;
@@ -1678,6 +1679,9 @@ static void im2col_kykxc_bf16_worker(int64_t y_start, int64_t y_end, void *arg) 
     const int64_t hw = ctx->hw;
     const int64_t k_elems = ctx->k_elems;
     const int64_t k_tail_elems = ctx->k_tail_elems;
+    const int64_t oy_base = ctx->oy_base;
+    const int64_t y_start = oy_base + rel_start;
+    const int64_t y_end = oy_base + rel_end;
     const size_t row_elems = (size_t)w * (size_t)c_in;
     const size_t span3_elems = (size_t)(3 * c_in);
     const size_t need_cap = 3 * row_elems;
@@ -1697,10 +1701,10 @@ static void im2col_kykxc_bf16_worker(int64_t y_start, int64_t y_end, void *arg) 
         g_im2col_ring_buf + 2 * row_elems,
     };
 
-    if (y_start - 1 >= 0) {
+    if (y_start - 1 >= 0 && y_start - 1 < h) {
         convert_nchw_row_to_hwc_bf16(x_nchw, hw, c_in, w, y_start - 1, ring[(y_start - 1) % 3]);
     }
-    if (y_start < h) {
+    if (y_start >= 0 && y_start < h) {
         convert_nchw_row_to_hwc_bf16(x_nchw, hw, c_in, w, y_start, ring[y_start % 3]);
     }
 
@@ -1712,9 +1716,10 @@ static void im2col_kykxc_bf16_worker(int64_t y_start, int64_t y_end, void *arg) 
         const uint16_t *r_mid = ring[y % 3];
         const uint16_t *r_bot = (y + 1 < h) ? ring[(y + 1) % 3] : NULL;
         const uint16_t *src_rows[3] = {r_top, r_mid, r_bot};
+        const int64_t out_row_base = (y - oy_base) * w;
 
         for (int64_t x = 0; x < w; ++x) {
-            uint16_t *drow = dst_mk + (y * w + x) * dst_stride_elems;
+            uint16_t *drow = dst_mk + (out_row_base + x) * dst_stride_elems;
             const int interior = (x > 0 && x + 1 < w);
             for (int64_t ky = 0; ky < 3; ++ky) {
                 const uint16_t *s_row = src_rows[ky];
@@ -1744,6 +1749,63 @@ static void im2col_kykxc_bf16_worker(int64_t y_start, int64_t y_end, void *arg) 
     }
 }
 
+int im2col_3x3_s1_p1_kykxc_bf16_pad_strip(
+    const float *x_nchw,
+    uint16_t *dst_mk,
+    int64_t dst_stride_elems,
+    int64_t dst_rows,
+    int64_t dst_cols,
+    int64_t c_in,
+    int64_t h,
+    int64_t w,
+    int64_t oy_start,
+    int64_t oy_end,
+    int zero_tail
+) {
+    if (oy_start < 0) oy_start = 0;
+    if (oy_end < 0 || oy_end > h) oy_end = h;
+    const int64_t strip_h = oy_end - oy_start;
+    if (strip_h <= 0) {
+        return 0;
+    }
+    const int64_t chunk_m = strip_h * w;
+    const int64_t k_elems = 9 * c_in;
+    const int64_t k_tail_elems = (dst_cols > k_elems) ? (dst_cols - k_elems) : 0;
+
+    im2col_kykxc_bf16_ctx_t ctx = {
+        .x_nchw = x_nchw,
+        .dst_mk = dst_mk,
+        .dst_stride_elems = dst_stride_elems,
+        .c_in = c_in,
+        .h = h,
+        .w = w,
+        .hw = h * w,
+        .k_elems = k_elems,
+        .k_tail_elems = k_tail_elems,
+        .oy_base = oy_start,
+    };
+    if (strip_h >= 8 && chunk_m * k_elems >= 32768) {
+        lse_parallel_for(strip_h, 4, im2col_kykxc_bf16_worker, &ctx);
+    } else {
+        im2col_kykxc_bf16_worker(0, strip_h, &ctx);
+    }
+
+    if (zero_tail && dst_rows > chunk_m) {
+        if (dst_stride_elems == dst_cols) {
+            bf16_zero_vec(
+                dst_mk + chunk_m * dst_stride_elems,
+                (size_t)(dst_rows - chunk_m) * (size_t)dst_cols
+            );
+        } else {
+            for (int64_t r = chunk_m; r < dst_rows; ++r) {
+                bf16_zero_vec(dst_mk + r * dst_stride_elems, (size_t)dst_cols);
+            }
+        }
+    }
+
+    return 0;
+}
+
 int im2col_3x3_s1_p1_kykxc_bf16_pad(
     const float *x_nchw,
     uint16_t *dst_mk,
@@ -1759,35 +1821,169 @@ int im2col_3x3_s1_p1_kykxc_bf16_pad(
      * Single-pass rolling 3-row L1/L2 cache-hot im2col: converts (1, c_in, h, w) float32
      * directly into dst_mk[(h*w)_pad, (9*c_in)_pad] bf16 without full-tensor HWC allocation.
      */
-    const int64_t hw = h * w;
-    const int64_t k_elems = 9 * c_in;
+    return im2col_3x3_s1_p1_kykxc_bf16_pad_strip(
+        x_nchw, dst_mk, dst_stride_elems, dst_rows, dst_cols, c_in, h, w, 0, h, zero_tail
+    );
+}
+
+typedef struct {
+    const float *x_nchw;
+    uint16_t *dst_mk;
+    int64_t dst_stride_elems;
+    int64_t c_in;
+    int64_t h;
+    int64_t w;
+    int64_t hw;
+    int64_t oh;
+    int64_t ow;
+    int64_t ksize;
+    int64_t stride;
+    int64_t padding;
+    int64_t k_elems;
+    int64_t k_tail_elems;
+    int64_t oy_base;
+} im2col_gen_bf16_ctx_t;
+
+static void im2col_gen_kykxc_bf16_worker(int64_t rel_start, int64_t rel_end, void *arg) {
+    const im2col_gen_bf16_ctx_t *ctx = (const im2col_gen_bf16_ctx_t *)arg;
+    const float *x_nchw = ctx->x_nchw;
+    uint16_t *dst_mk = ctx->dst_mk;
+    const int64_t dst_stride_elems = ctx->dst_stride_elems;
+    const int64_t c_in = ctx->c_in;
+    const int64_t h = ctx->h;
+    const int64_t w = ctx->w;
+    const int64_t hw = ctx->hw;
+    const int64_t ow = ctx->ow;
+    const int64_t ksize = ctx->ksize;
+    const int64_t stride = ctx->stride;
+    const int64_t padding = ctx->padding;
+    const int64_t k_elems = ctx->k_elems;
+    const int64_t k_tail_elems = ctx->k_tail_elems;
+    const int64_t oy_base = ctx->oy_base;
+    const int64_t oy_start = oy_base + rel_start;
+    const int64_t oy_end = oy_base + rel_end;
+    const size_t row_elems = (size_t)w * (size_t)c_in;
+    const size_t span_k_elems = (size_t)(ksize * c_in);
+    const size_t need_cap = (size_t)ksize * row_elems;
+
+    if (need_cap > g_im2col_ring_cap) {
+        uint16_t *nbuf = (uint16_t *)realloc(g_im2col_ring_buf, need_cap * sizeof(uint16_t));
+        if (!nbuf) {
+            return;
+        }
+        g_im2col_ring_buf = nbuf;
+        g_im2col_ring_cap = need_cap;
+    }
+
+    int64_t next_iy = oy_start * stride - padding;
+    if (next_iy < 0) next_iy = 0;
+
+    for (int64_t oy = oy_start; oy < oy_end; ++oy) {
+        const int64_t iy_top = oy * stride - padding;
+        const int64_t iy_bot = iy_top + ksize - 1;
+        const int64_t need_hi = (iy_bot < h) ? iy_bot : (h - 1);
+        while (next_iy <= need_hi) {
+            uint16_t *ring_slot = g_im2col_ring_buf + (size_t)(next_iy % ksize) * row_elems;
+            convert_nchw_row_to_hwc_bf16(x_nchw, hw, c_in, w, next_iy, ring_slot);
+            ++next_iy;
+        }
+
+        const int64_t out_row_base = (oy - oy_base) * ow;
+        for (int64_t ox = 0; ox < ow; ++ox) {
+            uint16_t *drow = dst_mk + (out_row_base + ox) * dst_stride_elems;
+            const int64_t ix_left = ox * stride - padding;
+            const int interior = (ix_left >= 0 && ix_left + ksize <= w);
+            for (int64_t ky = 0; ky < ksize; ++ky) {
+                const int64_t iy = iy_top + ky;
+                uint16_t *dk = drow + (size_t)ky * span_k_elems;
+                if (iy < 0 || iy >= h) {
+                    bf16_zero_vec(dk, span_k_elems);
+                    continue;
+                }
+                const uint16_t *s_row = g_im2col_ring_buf + (size_t)(iy % ksize) * row_elems;
+                if (interior) {
+                    bf16_copy_vec(dk, s_row + (size_t)ix_left * (size_t)c_in, span_k_elems);
+                } else {
+                    for (int64_t kx = 0; kx < ksize; ++kx) {
+                        const int64_t ix = ix_left + kx;
+                        uint16_t *dkx = dk + (size_t)kx * (size_t)c_in;
+                        if (ix < 0 || ix >= w) {
+                            bf16_zero_vec(dkx, (size_t)c_in);
+                        } else {
+                            bf16_copy_vec(dkx, s_row + (size_t)ix * (size_t)c_in, (size_t)c_in);
+                        }
+                    }
+                }
+            }
+            if (k_tail_elems > 0) {
+                bf16_zero_vec(drow + k_elems, (size_t)k_tail_elems);
+            }
+        }
+    }
+}
+
+int im2col_kxk_kykxc_bf16_pad(
+    const float *x_nchw,
+    uint16_t *dst_mk,
+    int64_t dst_stride_elems,
+    int64_t dst_rows,
+    int64_t dst_cols,
+    int64_t c_in,
+    int64_t h,
+    int64_t w,
+    int64_t ksize,
+    int64_t stride,
+    int64_t padding,
+    int64_t oy_start,
+    int64_t oy_end,
+    int zero_tail
+) {
+    if (ksize <= 0 || stride <= 0 || padding < 0) {
+        return -1;
+    }
+    const int64_t oh = (h + 2 * padding - ksize) / stride + 1;
+    const int64_t ow = (w + 2 * padding - ksize) / stride + 1;
+    if (oy_start < 0) oy_start = 0;
+    if (oy_end < 0 || oy_end > oh) oy_end = oh;
+    const int64_t strip_h = oy_end - oy_start;
+    if (strip_h <= 0) {
+        return 0;
+    }
+    const int64_t chunk_m = strip_h * ow;
+    const int64_t k_elems = ksize * ksize * c_in;
     const int64_t k_tail_elems = (dst_cols > k_elems) ? (dst_cols - k_elems) : 0;
 
-    im2col_kykxc_bf16_ctx_t ctx = {
+    im2col_gen_bf16_ctx_t ctx = {
         .x_nchw = x_nchw,
         .dst_mk = dst_mk,
         .dst_stride_elems = dst_stride_elems,
         .c_in = c_in,
         .h = h,
         .w = w,
-        .hw = hw,
+        .hw = h * w,
+        .oh = oh,
+        .ow = ow,
+        .ksize = ksize,
+        .stride = stride,
+        .padding = padding,
         .k_elems = k_elems,
         .k_tail_elems = k_tail_elems,
+        .oy_base = oy_start,
     };
-    if (h >= 8 && hw * k_elems >= 32768) {
-        lse_parallel_for(h, 4, im2col_kykxc_bf16_worker, &ctx);
+    if (strip_h >= 8 && chunk_m * k_elems >= 32768) {
+        lse_parallel_for(strip_h, 4, im2col_gen_kykxc_bf16_worker, &ctx);
     } else {
-        im2col_kykxc_bf16_worker(0, h, &ctx);
+        im2col_gen_kykxc_bf16_worker(0, strip_h, &ctx);
     }
 
-    if (zero_tail && dst_rows > hw) {
+    if (zero_tail && dst_rows > chunk_m) {
         if (dst_stride_elems == dst_cols) {
             bf16_zero_vec(
-                dst_mk + hw * dst_stride_elems,
-                (size_t)(dst_rows - hw) * (size_t)dst_cols
+                dst_mk + chunk_m * dst_stride_elems,
+                (size_t)(dst_rows - chunk_m) * (size_t)dst_cols
             );
         } else {
-            for (int64_t r = hw; r < dst_rows; ++r) {
+            for (int64_t r = chunk_m; r < dst_rows; ++r) {
                 bf16_zero_vec(dst_mk + r * dst_stride_elems, (size_t)dst_cols);
             }
         }
@@ -1810,6 +2006,7 @@ void f32_unpad_transpose_bias_relu(
      * vector bias addition and ReLU before storing contiguous channel rows.
      */
     const __m512 vzero = _mm512_setzero_ps();
+    const __m512 vsix = _mm512_set1_ps(6.0f);
     float tile[64][16];
 
     for (int64_t c0 = 0; c0 < c_out; c0 += 16) {
@@ -1825,8 +2022,10 @@ void f32_unpad_transpose_bias_relu(
                 if (bias) {
                     v = _mm512_add_ps(v, vbias);
                 }
-                if (apply_relu) {
+                if (apply_relu == 1) {
                     v = _mm512_max_ps(v, vzero);
+                } else if (apply_relu == 2) {
+                    v = _mm512_min_ps(_mm512_max_ps(v, vzero), vsix);
                 }
                 _mm512_storeu_ps(tile[mm], v);
             }
@@ -1860,6 +2059,7 @@ static void bf16_unpad_tr_worker(int64_t blk_start, int64_t blk_end, void *arg) 
     const int64_t c_out = ctx->c_out;
     const int apply_relu = ctx->apply_relu;
     const __m512 vzero = _mm512_setzero_ps();
+    const __m512 vsix = _mm512_set1_ps(6.0f);
     float tile[64][16];
 
     for (int64_t blk = blk_start; blk < blk_end; ++blk) {
@@ -1877,8 +2077,10 @@ static void bf16_unpad_tr_worker(int64_t blk_start, int64_t blk_end, void *arg) 
                 if (bias) {
                     v = _mm512_add_ps(v, vbias);
                 }
-                if (apply_relu) {
+                if (apply_relu == 1) {
                     v = _mm512_max_ps(v, vzero);
+                } else if (apply_relu == 2) {
+                    v = _mm512_min_ps(_mm512_max_ps(v, vzero), vsix);
                 }
                 _mm512_storeu_ps(tile[mm], v);
             }

@@ -310,7 +310,7 @@ class VideoDepthAnythingModel:
         for blk, proj_w, _, fc2_w, _ in self._folded_blocks:
             self._npu_mm.prewarm_weight(self._wt(blk.qkv_weight))
             self._npu_mm.prewarm_weight(self._wt(proj_w))
-            self._npu_mm.prewarm_weight(self._wt(blk.fc1_weight))
+            self._npu_mm.prewarm_weight(self._wt(blk.fc1_weight), bias=blk.fc1_bias)
             self._npu_mm.prewarm_weight(self._wt(fc2_w))
         for ra in w.reassemble:
             self._npu_mm.prewarm_weight(self._wt(self._conv_wt(ra.proj_weight)))
@@ -547,8 +547,17 @@ class VideoDepthAnythingModel:
             x = x + self._linear(ctx, proj_w, proj_b)
 
             h_norm2 = _layer_norm(x, blk.norm2_weight, blk.norm2_bias, cfg.layer_norm_eps)
-            mlp_hid = self._linear(h_norm2, blk.fc1_weight, blk.fc1_bias, activation="gelu")
-            x = x + self._linear(mlp_hid, fc2_w, fc2_b)
+            if self._npu_mm is not None and self._npu_mm._use_bf16_out:
+                x = x + self._npu_mm.matmul_mlp_gelu(
+                    h_norm2,
+                    self._wt(blk.fc1_weight),
+                    blk.fc1_bias,
+                    self._wt(fc2_w),
+                    fc2_b,
+                )
+            else:
+                mlp_hid = self._linear(h_norm2, blk.fc1_weight, blk.fc1_bias, activation="gelu")
+                x = x + self._linear(mlp_hid, fc2_w, fc2_b)
 
             if idx in tap_set:
                 tapped = _layer_norm(x, w.backbone_norm_weight, w.backbone_norm_bias, cfg.layer_norm_eps)

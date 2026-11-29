@@ -271,6 +271,7 @@ class VideoDepthAnythingModel:
         self._conv_kykxc_wt_cache: dict[int, np.ndarray] = {}
         self._deconv_wt_cache: dict[int, np.ndarray] = {}
         self._motion_ctxs: tuple[_MotionCtx, ...] = tuple(_build_motion_ctx(m) for m in weights.motion_modules)
+        self._ncnn_gpu: Any = None
         self._torch_ctx: dict[str, Any] | None = None
 
         # Streaming temporal KV-factorized history state (matches infer_video_depth_one)
@@ -285,7 +286,7 @@ class VideoDepthAnythingModel:
         if self.backend == "npu":
             self._npu_mm = NpuMatMulExecutor()
         elif self.backend == "gpu":
-            self._init_torch_gpu()
+            self._init_ncnn_gpu()
 
     def reset_temporal_state(self) -> None:
         """Clear streaming frame history while preserving compiled NPU kernels and weights."""
@@ -295,6 +296,13 @@ class VideoDepthAnythingModel:
         self._kv_work.clear()
         self._slot1_id = None
         self._kv_ring_cursor = 2
+
+    def _init_ncnn_gpu(self) -> None:
+        from .ncnn_gpu import NcnnVdaRunner
+
+        ph = self.config.input_size // self.config.patch_size
+        pos_embed = self._get_pos_embed(ph, ph)
+        self._ncnn_gpu = NcnnVdaRunner(self.config, self.weights, pos_embed)
 
     def _init_torch_gpu(self) -> None:
         import torch  # type: ignore[import-not-found]
@@ -736,17 +744,30 @@ class VideoDepthAnythingModel:
 
     def infer(self, rgb: np.ndarray) -> InferenceResult:
         """Run one streaming frame of Video Depth Anything and update temporal KV history."""
-        if self.backend == "gpu":
-            raise NotImplementedError("PyTorch GPU path requires PyTorch CUDA/XPU (not active on this host)")
-
         if self._npu_mm is not None:
             self._npu_mm.reset_stats()
 
         t0 = time.perf_counter()
         pixel_values = self.preprocess(rgb)
-        taps, ph, pw = self._forward_backbone(pixel_values)
-        t_bb = time.perf_counter()
-        depth, new_cache = self._forward_temporal_dpt(taps, ph, pw)
+        if self._ncnn_gpu is not None:
+            l1_rn, l2_rn, l3, l4 = self._ncnn_gpu.run_backbone(pixel_values)
+            t_bb = time.perf_counter()
+            has_history = self._frame_id >= 0
+            ring_fn = host_ops.temporal_attn_roll_ring
+            l3, kv_m0 = self._ncnn_gpu.run_motion_module(0, l3, self._motion_ctxs[0], 0, has_history, self._kv_work, self._kv_ring_cursor, ring_fn)
+            l4, kv_m1 = self._ncnn_gpu.run_motion_module(1, l4, self._motion_ctxs[1], 2, has_history, self._kv_work, self._kv_ring_cursor, ring_fn)
+            l3_rn, p4 = self._ncnn_gpu.run_mid(l3, l4)
+            p4, kv_m2 = self._ncnn_gpu.run_motion_module(2, p4, self._motion_ctxs[2], 4, has_history, self._kv_work, self._kv_ring_cursor, ring_fn)
+            p3 = self._ncnn_gpu.run_rf3(p4, l3_rn)
+            p3, kv_m3 = self._ncnn_gpu.run_motion_module(3, p3, self._motion_ctxs[3], 6, has_history, self._kv_work, self._kv_ring_cursor, ring_fn)
+            depth = self._ncnn_gpu.run_tail(p3, l2_rn, l1_rn)
+            new_cache = kv_m0 + kv_m1 + kv_m2 + kv_m3
+            if has_history:
+                self._kv_ring_cursor = 2 + ((self._kv_ring_cursor - 2 + 1) % (_INFER_LEN - 3))
+        else:
+            taps, ph, pw = self._forward_backbone(pixel_values)
+            t_bb = time.perf_counter()
+            depth, new_cache = self._forward_temporal_dpt(taps, ph, pw)
 
         # Update streaming window cache matching upstream video_depth_stream.py
         self._frame_id += 1
@@ -779,6 +800,9 @@ class VideoDepthAnythingModel:
     def close(self) -> None:
         if self._npu_mm is not None:
             self._npu_mm.close()
+        if self._ncnn_gpu is not None:
+            self._ncnn_gpu.close()
+            self._ncnn_gpu = None
         self.reset_temporal_state()
         self._torch_ctx = None
         self._wt_cache.clear()

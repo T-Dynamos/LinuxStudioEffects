@@ -550,11 +550,16 @@ class PortraitBlurEffect(FrameEffect):
         if self.blur_strength <= 0.0:
             return np.ascontiguousarray(frame, dtype=np.uint8)
 
-        l0 = np.ascontiguousarray(frame_to_channels(frame, fmt), dtype=np.uint8)
-        l1, l2, l3 = self._build_blur_pyramid(l0, coc_unscaled)
-        coc_u8 = np.clip(np.round(coc_scaled * np.float32(255.0)), 0, 255).astype(np.uint8)
-        composited = self._composite_bokeh(l0, l1, l2, l3, coc_u8)
-        return channels_to_frame(composited, fmt)
+        from ...kivy_compositor import get_kivy_compositor
+
+        return get_kivy_compositor().composite_portrait_bokeh(
+            frame,
+            coc_unscaled,
+            coc_scaled,
+            fmt,
+            blur_passes=self.blur_passes,
+            halo_suppression=self.halo_suppression,
+        )
 
     def process(self, frame: np.ndarray, ctx: FrameContext | None = None) -> np.ndarray:
         pixel_format = (

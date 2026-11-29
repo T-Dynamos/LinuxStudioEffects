@@ -426,30 +426,19 @@ class PortraitLightEffect(FrameEffect):
         light_hw = self.compute_light_map(depth_raw, h, w)
         self.last_light_map = light_hw
 
-        if self.visualize_light:
-            vis = np.clip(np.round((light_hw / np.float32(max(self.intensity, 1.0))) * np.float32(255.0)), 0, 255).astype(np.uint8)
-            if is_yuv422(fmt):
-                neutral = np.full((h, w // 2), 128, dtype=np.uint8)
-                return pack_yuv422(vis, neutral, neutral, fmt)
-            return np.repeat(vis[:, :, None], 3, axis=2)
+        from ...kivy_compositor import get_kivy_compositor
 
-        if is_yuv422(fmt):
-            y, u, v = split_yuv422(frame, fmt)
-            y_lit = _relight_luma_u8(y, light_hw)
-            out_frame = pack_yuv422(y_lit, u, v, fmt)
-            return draw_light_ball(out_frame, fmt, self.light_pos, self.light_color) if self.show_light_ball else out_frame
-
-        lc = self.light_color
-        # Blend tint only above ambient baseline so dark room ambient isn't shifted color-wise
-        base = np.float32(self.ambient)
-        delta = np.maximum(light_hw - base, np.float32(0.0))
-        common = np.minimum(light_hw, base)
-        if fmt == "BGR3":
-            gain_3 = np.stack([common + delta * np.float32(lc[2]), common + delta * np.float32(lc[1]), common + delta * np.float32(lc[0])], axis=2)
-        else:
-            gain_3 = np.stack([common + delta * np.float32(lc[0]), common + delta * np.float32(lc[1]), common + delta * np.float32(lc[2])], axis=2)
-        out_frame = _relight_rgb_u8(frame, gain_3)
-        return draw_light_ball(out_frame, fmt, self.light_pos, self.light_color) if self.show_light_ball else out_frame
+        return get_kivy_compositor().composite_portrait_light(
+            frame,
+            light_hw,
+            fmt,
+            ambient=self.ambient,
+            intensity=self.intensity,
+            light_color=self.light_color,
+            visualize_light=self.visualize_light,
+            show_light_ball=self.show_light_ball,
+            light_pos=self.light_pos,
+        )
 
     def process(self, frame: np.ndarray, ctx: FrameContext | None = None) -> np.ndarray:
         pixel_format = (

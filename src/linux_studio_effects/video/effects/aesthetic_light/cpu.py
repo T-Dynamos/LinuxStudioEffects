@@ -318,49 +318,22 @@ class AestheticLightEffect(PortraitLightEffect):
         light_hw = self.compute_light_map(depth_raw, h, w)
         self.last_light_map = light_hw
         assert self._last_base_map is not None and self._last_key_map is not None
-        base_hw = self._last_base_map
-        key_hw = self._last_key_map
 
-        if self.visualize_light:
-            vis = np.clip(np.round((light_hw / np.float32(max(self.intensity, 1.0))) * np.float32(255.0)), 0, 255).astype(np.uint8)
-            if is_yuv422(fmt):
-                neutral = np.full((h, w // 2), 128, dtype=np.uint8)
-                return pack_yuv422(vis, neutral, neutral, fmt)
-            return np.repeat(vis[:, :, None], 3, axis=2)
+        from ...kivy_compositor import get_kivy_compositor
 
-        sc = self.shadow_color
-        lc = self.light_color
-
-        if is_yuv422(fmt):
-            y, u, v = split_yuv422(frame, fmt)
-            sc_y = np.float32(0.299 * sc[0] + 0.587 * sc[1] + 0.114 * sc[2])
-            lc_y = np.float32(0.299 * lc[0] + 0.587 * lc[1] + 0.114 * lc[2])
-            y_gain = base_hw * sc_y + key_hw * lc_y
-            y_lit = _relight_luma_u8(y, y_gain)
-
-            # Apply proportional warm-white / cool-shadow chroma shift on 4:2:2 U/V pairs.
-            key_pair = np.float32(0.5) * (key_hw[:, 0::2] + key_hw[:, 1::2])
-            base_pair = np.float32(0.5) * (base_hw[:, 0::2] + base_hw[:, 1::2])
-            y_pair = (y_lit[:, 0::2].astype(np.float32) + y_lit[:, 1::2].astype(np.float32)) * np.float32(0.5 / 255.0)
-            y_norm = np.float32(0.5) * (y_gain[:, 0::2] + y_gain[:, 1::2])
-            r_pair = base_pair * np.float32(sc[0]) + key_pair * np.float32(lc[0])
-            b_pair = base_pair * np.float32(sc[2]) + key_pair * np.float32(lc[2])
-            du = (b_pair - y_norm) * np.float32(64.0) * y_pair
-            dv = (r_pair - y_norm) * np.float32(64.0) * y_pair
-            u_out = np.clip(np.round(u.astype(np.float32) + du), 0.0, 255.0).astype(np.uint8)
-            v_out = np.clip(np.round(v.astype(np.float32) + dv), 0.0, 255.0).astype(np.uint8)
-            out_frame = pack_yuv422(y_lit, u_out, v_out, fmt)
-            return draw_light_ball(out_frame, fmt, self.light_pos, self.light_color) if self.show_light_ball else out_frame
-
-        r_gain = base_hw * np.float32(sc[0]) + key_hw * np.float32(lc[0])
-        g_gain = base_hw * np.float32(sc[1]) + key_hw * np.float32(lc[1])
-        b_gain = base_hw * np.float32(sc[2]) + key_hw * np.float32(lc[2])
-        if fmt == "BGR3":
-            gain_3 = np.stack([b_gain, g_gain, r_gain], axis=2)
-        else:
-            gain_3 = np.stack([r_gain, g_gain, b_gain], axis=2)
-        out_frame = _relight_rgb_u8(frame, gain_3)
-        return draw_light_ball(out_frame, fmt, self.light_pos, self.light_color) if self.show_light_ball else out_frame
+        return get_kivy_compositor().composite_aesthetic_light(
+            frame,
+            self._last_base_map,
+            self._last_key_map,
+            light_hw,
+            fmt,
+            intensity=self.intensity,
+            shadow_color=self.shadow_color,
+            light_color=self.light_color,
+            visualize_light=self.visualize_light,
+            show_light_ball=self.show_light_ball,
+            light_pos=self.light_pos,
+        )
 
     def teardown(self) -> None:
         self._last_key_map = None

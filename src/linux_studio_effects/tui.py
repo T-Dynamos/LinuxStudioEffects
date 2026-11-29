@@ -562,7 +562,7 @@ class StudioEffectsApp(App[None]):
                         yield RadioButton(name, id=f"eff_{name}", value=(name == self._effect_name))
                 yield Static("Backend", classes="section_title")
                 with RadioSet(id="device_radio"):
-                    for dev in ("auto", "npu", "cpu"):
+                    for dev in ("auto", "npu", "gpu", "cpu"):
                         yield RadioButton(dev.upper(), id=f"dev_{dev}", value=(dev == self._device))
                 with Horizontal(id="mirror_row"):
                     yield Static("Mirror: ")

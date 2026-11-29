@@ -446,21 +446,6 @@ def _load_c_lib() -> ctypes.CDLL | None:
     ]
     lib.crop_bilinear_resize_rgb_u8.restype = ctypes.c_int
 
-    lib.crop_bilinear_resize_yuyv_u8.argtypes = [
-        _C_U8_PTR,
-        _C_U8_PTR,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-    ]
-    lib.crop_bilinear_resize_yuyv_u8.restype = ctypes.c_int
-
     return lib
 
 
@@ -1259,40 +1244,6 @@ def crop_bilinear_resize_rgb_u8_fast(
     out = np.empty((out_h, out_w, 3), dtype=np.uint8)
     rc = _LIB.crop_bilinear_resize_rgb_u8(
         _ptr_u8(src_c), _ptr_u8(out), in_h, in_w, int(x0), int(y0), int(crop_w), int(crop_h), int(out_h), int(out_w)
-    )
-    return out if rc == 0 else None
-
-
-def crop_bilinear_resize_yuyv_u8_fast(
-    src: np.ndarray,
-    x0: int,
-    y0: int,
-    crop_w: int,
-    crop_h: int,
-    out_h: int,
-    out_w: int,
-    pixel_format: str,
-) -> np.ndarray | None:
-    """Crop & bilinearly resize packed YUYV/UYVY directly in C with no YUV444 intermediate."""
-    if _LIB is None:
-        return None
-    in_h, in_pair_w, c = src.shape
-    if c != 4 or (out_w & 1):
-        raise ValueError(f"Expected packed (H, W//2, 4) and even out_w, got {src.shape}, {out_w}")
-    src_c = np.ascontiguousarray(src, dtype=np.uint8)
-    out = np.empty((out_h, out_w // 2, 4), dtype=np.uint8)
-    rc = _LIB.crop_bilinear_resize_yuyv_u8(
-        _ptr_u8(src_c),
-        _ptr_u8(out),
-        in_h,
-        in_pair_w,
-        int(x0),
-        int(y0),
-        int(crop_w),
-        int(crop_h),
-        int(out_h),
-        out_w // 2,
-        int(pixel_format.upper() == "UYVY"),
     )
     return out if rc == 0 else None
 

@@ -18,6 +18,7 @@ from linux_studio_effects.video import (
     FrameGraph,
     create_effect,
 )
+from linux_studio_effects.video.backend import is_device_available
 from linux_studio_effects.video.effects.automatic_framing.cpu import (
     AutomaticFramingEffect as CpuAutomaticFramingEffect,
     estimate_framing_target,
@@ -144,8 +145,31 @@ class AutomaticFramingUnitTests(unittest.TestCase):
             graph.teardown()
 
     def test_gpu_backend_rejected_for_automatic_framing(self) -> None:
-        with self.assertRaises(DeviceUnavailableError):
-            create_effect("automatic_framing", device="gpu")
+        if is_device_available("gpu"):
+            cfg = get_modnet_config("webcam", max_size=128)
+            weights = create_synthetic_weights(cfg, seed=23)
+            rgb = np.random.default_rng(23).integers(0, 256, size=(120, 160, 3), dtype=np.uint8)
+            cpu_eff = create_effect(
+                "automatic_framing", device="cpu", max_size=128, weights=weights, async_tracking=False
+            )
+            gpu_eff = create_effect(
+                "automatic_framing", device="gpu", max_size=128, weights=weights, async_tracking=False
+            )
+            try:
+                cpu_out = cpu_eff.process(rgb, FrameContext(1, 0.0, 160, 120, 30.0))
+                gpu_out = gpu_eff.process(rgb, FrameContext(1, 0.0, 160, 120, 30.0))
+            finally:
+                cpu_eff.teardown()
+                gpu_eff.teardown()
+            self.assertEqual(gpu_out.shape, rgb.shape)
+            self.assertEqual(gpu_out.dtype, np.uint8)
+            assert cpu_eff.last_result is not None and gpu_eff.last_result is not None
+            corr = float(np.corrcoef(cpu_eff.last_result.alpha.ravel(), gpu_eff.last_result.alpha.ravel())[0, 1])
+            self.assertGreater(corr, 0.99)
+            self.assertEqual(cpu_eff.last_crop, gpu_eff.last_crop)
+        else:
+            with self.assertRaises(DeviceUnavailableError):
+                create_effect("automatic_framing", device="gpu")
 
 
 class AutomaticFramingNpuTests(unittest.TestCase):

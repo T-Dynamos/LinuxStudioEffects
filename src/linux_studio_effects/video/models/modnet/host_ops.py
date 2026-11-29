@@ -138,15 +138,6 @@ def _load_c_lib() -> ctypes.CDLL | None:
     ]
     lib.ibnorm_tail_relu_f32.restype = None
 
-    lib.alpha_composite_bg_u8.argtypes = [
-        _C_U8_PTR,
-        _C_U8_PTR,
-        _C_FLOAT_PTR,
-        _C_U8_PTR,
-        ctypes.c_int64,
-    ]
-    lib.alpha_composite_bg_u8.restype = None
-
     lib.extract_luma_low_f32.argtypes = [
         _C_U8_PTR,
         ctypes.c_int,
@@ -167,30 +158,6 @@ def _load_c_lib() -> ctypes.CDLL | None:
         ctypes.c_int,
     ]
     lib.bilinear_resize_clamp01_f32.restype = ctypes.c_int
-
-    lib.downsample2x_bg_hw4_alpha_f32.argtypes = [
-        _C_U8_PTR,
-        ctypes.c_int,
-        _C_FLOAT_PTR,
-        _C_FLOAT_PTR,
-        ctypes.c_int,
-        ctypes.c_int,
-    ]
-    lib.downsample2x_bg_hw4_alpha_f32.restype = None
-
-    lib.unpremul_upsample_bg_composite_u8.argtypes = [
-        _C_U8_PTR,
-        ctypes.c_int,
-        _C_FLOAT_PTR,
-        _C_FLOAT_PTR,
-        _C_U8_PTR,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_float,
-    ]
-    lib.unpremul_upsample_bg_composite_u8.restype = ctypes.c_int
     return lib
 
 
@@ -415,68 +382,6 @@ def bilinear_resize_clamp01(src: np.ndarray, out_h: int, out_w: int) -> np.ndarr
             return out
     resized = vda_host_ops.bilinear_resize_nchw(s_c[None, None, :, :], out_h, out_w, align_corners=False)[0, 0]
     return np.clip(resized, 0.0, 1.0)
-
-
-def downsample2x_bg_hw4_alpha(frame: np.ndarray, pixel_format: str, alpha_hw: np.ndarray) -> np.ndarray | None:
-    """Compute weighted 2x background downsample (H//2, W//2, 4) directly from native frame and alpha."""
-    if _LIB is None:
-        return None
-    f_c = np.ascontiguousarray(frame, dtype=np.uint8)
-    a_c = np.ascontiguousarray(alpha_hw, dtype=np.float32)
-    in_h, in_w = a_c.shape
-    out_h = (in_h + 1) >> 1
-    out_w = (in_w + 1) >> 1
-    out = np.empty((out_h, out_w, 4), dtype=np.float32)
-    code = _fmt_code(pixel_format)
-    _LIB.downsample2x_bg_hw4_alpha_f32(_ptr_u8(f_c), 0 if code == 3 else code, _ptr_f32(a_c), _ptr_f32(out), int(in_h), int(in_w))
-    return out
-
-
-def unpremul_upsample_bg_composite(
-    fg_frame: np.ndarray,
-    pixel_format: str,
-    bg_hw4: np.ndarray,
-    alpha_hw: np.ndarray,
-    blur_strength: float,
-) -> np.ndarray | None:
-    """Fused unpremul + upsample + alpha composite directly to native frame format in one pass."""
-    if _LIB is None:
-        return None
-    f_c = np.ascontiguousarray(fg_frame, dtype=np.uint8)
-    bg_c = np.ascontiguousarray(bg_hw4, dtype=np.float32)
-    a_c = np.ascontiguousarray(alpha_hw, dtype=np.float32)
-    out = np.empty_like(f_c)
-    out_h, out_w = a_c.shape
-    bg_h, bg_w, _ = bg_c.shape
-    code = _fmt_code(pixel_format)
-    rc = _LIB.unpremul_upsample_bg_composite_u8(
-        _ptr_u8(f_c),
-        0 if code == 3 else code,
-        _ptr_f32(bg_c),
-        _ptr_f32(a_c),
-        _ptr_u8(out),
-        int(out_h),
-        int(out_w),
-        int(bg_h),
-        int(bg_w),
-        float(blur_strength),
-    )
-    return out if rc == 0 else None
-
-
-def alpha_composite_bg_u8(fg_rgb: np.ndarray, bg_rgb: np.ndarray, alpha_hw: np.ndarray) -> np.ndarray:
-    """Composite uint8 (H, W, 3) foreground over background using float32 alpha matte in [0, 1]."""
-    fg_c = np.ascontiguousarray(fg_rgb, dtype=np.uint8)
-    bg_c = np.ascontiguousarray(bg_rgb, dtype=np.uint8)
-    a_c = np.ascontiguousarray(alpha_hw, dtype=np.float32)
-    if _LIB is not None:
-        out = np.empty_like(fg_c)
-        _LIB.alpha_composite_bg_u8(_ptr_u8(fg_c), _ptr_u8(bg_c), _ptr_f32(a_c), _ptr_u8(out), a_c.size)
-        return out
-
-    a = np.clip(a_c, 0.0, 1.0)[:, :, None]
-    out_f = fg_c.astype(np.float32) * a + bg_c.astype(np.float32) * (np.float32(1.0) - a)
-    return np.clip(np.round(out_f), 0.0, 255.0).astype(np.uint8)
 
 
 def _make_bilinear_1d(in_len: int, out_len: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:

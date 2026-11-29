@@ -38,9 +38,18 @@ def is_device_available(device: str) -> bool:
             if torch.cuda.is_available():
                 return True
             xpu = getattr(torch, "xpu", None)
-            return bool(xpu is not None and xpu.is_available())
+            if xpu is not None and xpu.is_available():
+                return True
         except Exception:
-            return False
+            pass
+        try:
+            import ncnn
+
+            if ncnn.get_gpu_count() > 0:
+                return True
+        except Exception:
+            pass
+        return False
     return False
 
 

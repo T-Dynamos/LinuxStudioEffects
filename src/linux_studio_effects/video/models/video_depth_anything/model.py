@@ -43,6 +43,7 @@ class InferenceResult:
 @dataclass
 class _TemporalAttnCtx:
     w_q_t: np.ndarray  # (C, C)
+    q_bias: np.ndarray  # (C,) precomputed pe[-1] @ W_q^T
     w_kv_t: np.ndarray  # (C, 2*C) fused K/V linear weight (no bias)
     w_out_t: np.ndarray  # (C, C)
     b_out: np.ndarray  # (C,)
@@ -212,10 +213,12 @@ def _conv_transpose2d_nchw(
 
 def _build_temporal_attn_ctx(w: TemporalAttentionWeights) -> _TemporalAttnCtx:
     pe = np.ascontiguousarray(w.pe[0], dtype=np.float32)
+    w_q_t = np.ascontiguousarray(w.to_q_weight.T)
     wt_k = np.ascontiguousarray(w.to_k_weight.T)
     wt_v = np.ascontiguousarray(w.to_v_weight.T)
     return _TemporalAttnCtx(
-        w_q_t=np.ascontiguousarray(w.to_q_weight.T),
+        w_q_t=w_q_t,
+        q_bias=np.ascontiguousarray(pe[_INFER_LEN - 1] @ w_q_t, dtype=np.float32),
         w_kv_t=np.ascontiguousarray(np.concatenate([w.to_k_weight, w.to_v_weight], axis=0).T),
         w_out_t=np.ascontiguousarray(w.to_out_weight.T),
         b_out=w.to_out_bias,
@@ -271,6 +274,16 @@ class VideoDepthAnythingModel:
         self._conv_kykxc_wt_cache: dict[int, np.ndarray] = {}
         self._deconv_wt_cache: dict[int, np.ndarray] = {}
         self._motion_ctxs: tuple[_MotionCtx, ...] = tuple(_build_motion_ctx(m) for m in weights.motion_modules)
+        self._folded_blocks = tuple(
+            (
+                blk,
+                np.ascontiguousarray(blk.proj_weight * blk.ls1[:, None], dtype=np.float32),
+                np.ascontiguousarray(blk.proj_bias * blk.ls1, dtype=np.float32),
+                np.ascontiguousarray(blk.fc2_weight * blk.ls2[:, None], dtype=np.float32),
+                np.ascontiguousarray(blk.fc2_bias * blk.ls2, dtype=np.float32),
+            )
+            for blk in weights.blocks
+        )
         self._ncnn_gpu: Any = None
         self._torch_ctx: dict[str, Any] | None = None
 
@@ -284,9 +297,37 @@ class VideoDepthAnythingModel:
         self._kv_ring_cursor: int = 2
 
         if self.backend == "npu":
-            self._npu_mm = NpuMatMulExecutor()
+            self._npu_mm = NpuMatMulExecutor(use_bf16_out=True, allow_narrow=False)
+            self._prewarm_npu_weights()
         elif self.backend == "gpu":
             self._init_ncnn_gpu()
+
+    def _prewarm_npu_weights(self) -> None:
+        if self._npu_mm is None:
+            return
+        w = self.weights
+        self._npu_mm.prewarm_weight(self._wt(self._conv_wt(w.patch_weight)))
+        for blk, proj_w, _, fc2_w, _ in self._folded_blocks:
+            self._npu_mm.prewarm_weight(self._wt(blk.qkv_weight))
+            self._npu_mm.prewarm_weight(self._wt(proj_w))
+            self._npu_mm.prewarm_weight(self._wt(blk.fc1_weight))
+            self._npu_mm.prewarm_weight(self._wt(fc2_w))
+        for ra in w.reassemble:
+            self._npu_mm.prewarm_weight(self._wt(self._conv_wt(ra.proj_weight)))
+            if ra.resize_weight is not None and ra.resize_weight.shape[2] == 3:
+                self._npu_mm.prewarm_weight(self._conv_kykxc_wt(ra.resize_weight))
+        for rw in w.layer_rn_weights:
+            self._npu_mm.prewarm_weight(self._conv_kykxc_wt(rw))
+        for mctx in self._motion_ctxs:
+            for mat in (mctx.proj_in_wt, mctx.attn0.w_kv_t, mctx.attn0.w_q_t, mctx.attn0.w_out_t, mctx.attn1.w_kv_t, mctx.attn1.w_q_t, mctx.attn1.w_out_t, mctx.ff_proj_wt, mctx.ff_out_wt, mctx.proj_out_wt):
+                self._npu_mm.prewarm_weight(mat)
+        for rf in w.refinenets:
+            self._npu_mm.prewarm_weight(self._wt(self._conv_wt(rf.out_conv_weight)))
+            for rcw in (rf.res1, rf.res2):
+                self._npu_mm.prewarm_weight(self._conv_kykxc_wt(rcw.conv1_weight))
+                self._npu_mm.prewarm_weight(self._conv_kykxc_wt(rcw.conv2_weight))
+        self._npu_mm.prewarm_weight(self._conv_kykxc_wt(w.output_conv1_weight))
+        self._npu_mm.prewarm_weight(self._conv_kykxc_wt(w.output_conv2_0_weight))
 
     def reset_temporal_state(self) -> None:
         """Clear streaming frame history while preserving compiled NPU kernels and weights."""
@@ -497,19 +538,17 @@ class VideoDepthAnythingModel:
         scale = np.float32(1.0 / math.sqrt(cfg.head_dim))
         n_tok = x.shape[0]
 
-        for idx, blk in enumerate(w.blocks):
+        for idx, (blk, proj_w, proj_b, fc2_w, fc2_b) in enumerate(self._folded_blocks):
             h_norm = _layer_norm(x, blk.norm1_weight, blk.norm1_bias, cfg.layer_norm_eps)
 
             # Fused QKV projection: 1 dispatch per block (weights already packed in .pth)
             qkv = np.ascontiguousarray(self._linear(h_norm, blk.qkv_weight, blk.qkv_bias), dtype=np.float32)
             ctx = host_ops.fused_mha_qkv(qkv, cfg.num_heads, cfg.head_dim, float(scale))
-            attn_out = self._linear(ctx, blk.proj_weight, blk.proj_bias)
-            x = x + attn_out * blk.ls1
+            x = x + self._linear(ctx, proj_w, proj_b)
 
             h_norm2 = _layer_norm(x, blk.norm2_weight, blk.norm2_bias, cfg.layer_norm_eps)
             mlp_hid = self._linear(h_norm2, blk.fc1_weight, blk.fc1_bias, activation="gelu")
-            mlp_out = self._linear(mlp_hid, blk.fc2_weight, blk.fc2_bias)
-            x = x + mlp_out * blk.ls2
+            x = x + self._linear(mlp_hid, fc2_w, fc2_b)
 
             if idx in tap_set:
                 tapped = _layer_norm(x, w.backbone_norm_weight, w.backbone_norm_bias, cfg.layer_norm_eps)
@@ -562,7 +601,7 @@ class VideoDepthAnythingModel:
                 cursor=2,
             )
         else:
-            q = np.ascontiguousarray(self._proj(x_dc + actx.pe[_INFER_LEN - 1], actx.w_q_t))
+            q = np.ascontiguousarray(self._proj(x_dc, actx.w_q_t, actx.q_bias))
             attn_out = host_ops.temporal_attn_roll_ring(
                 q,
                 k_cur_raw,

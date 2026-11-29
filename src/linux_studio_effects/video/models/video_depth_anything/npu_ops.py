@@ -435,11 +435,12 @@ def _build_narrow_n_design(
 class NpuMatMulExecutor:
     """Manages 16-core DispatchTime IRON MatMul xclbins with cached instruction BOs."""
 
-    def __init__(self, *, use_bf16_out: bool | None = None) -> None:
+    def __init__(self, *, use_bf16_out: bool | None = None, allow_narrow: bool = True) -> None:
         if use_bf16_out is None:
             env = os.environ.get("LSE_NPU_BF16_OUT", "").strip().lower()
             use_bf16_out = env in ("1", "true", "yes")
         self._use_bf16_out = bool(use_bf16_out)
+        self._allow_narrow = bool(allow_narrow)
         self._c_dtype: type = bfloat16 if self._use_bf16_out else np.float32
         self._out_tag: str = "bf16" if self._use_bf16_out else "f32"
 
@@ -789,6 +790,17 @@ class NpuMatMulExecutor:
         self._weight_cache[key] = (b_mat, t_b)
         return t_b
 
+    def prewarm_weight(self, b_mat: np.ndarray) -> None:
+        """Pre-convert and upload a persistent float32 (K, N) weight matrix onto NPU device memory."""
+        k, n = b_mat.shape
+        is_narrow = self._allow_narrow and (n <= _NARROW_N_THRESHOLD)
+        n_align = _N_ALIGN_NARROW if is_narrow else _N_ALIGN
+        k_pad = _align_up(k, _TK)
+        n_pad = _align_up(n, n_align)
+        if k_pad * n_pad > _MAX_B_ELEMS:
+            return
+        self._get_weight_tensor(b_mat, k_pad, n_pad)
+
     def matmul(
         self,
         a: np.ndarray,
@@ -836,7 +848,7 @@ class NpuMatMulExecutor:
             if bias_1d.shape[0] != n:
                 raise ValueError(f"Bias length mismatch: expected {n}, got {bias_1d.shape[0]}")
 
-        is_narrow = (n <= _NARROW_N_THRESHOLD) and (m > 384)
+        is_narrow = self._allow_narrow and (n <= _NARROW_N_THRESHOLD) and (m > 384)
         m_align = _M_ALIGN_NARROW if is_narrow else _M_ALIGN
         n_align = _N_ALIGN_NARROW if is_narrow else _N_ALIGN
 
@@ -972,7 +984,7 @@ class NpuMatMulExecutor:
         if bk != k:
             raise ValueError(f"Weight inner dim {bk} != {k}")
 
-        is_narrow = (n <= _NARROW_N_THRESHOLD) and (m > 384)
+        is_narrow = self._allow_narrow and (n <= _NARROW_N_THRESHOLD) and (m > 384)
         m_align = _M_ALIGN_NARROW if is_narrow else _M_ALIGN
         n_align = _N_ALIGN_NARROW if is_narrow else _N_ALIGN
         mp = _align_up(m, m_align) if m_pad is None else m_pad
@@ -1027,7 +1039,7 @@ class NpuMatMulExecutor:
         if bk != k:
             raise ValueError(f"Weight inner dim {bk} != {ksize}*{ksize}*c_in={k}")
 
-        is_narrow = (n <= _NARROW_N_THRESHOLD) and (m > 384)
+        is_narrow = self._allow_narrow and (n <= _NARROW_N_THRESHOLD) and (m > 384)
         m_align = _M_ALIGN_NARROW if is_narrow else _M_ALIGN
         n_align = _N_ALIGN_NARROW if is_narrow else _N_ALIGN
 

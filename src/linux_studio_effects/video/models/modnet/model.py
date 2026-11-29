@@ -60,6 +60,43 @@ class ModnetModel:
             from ..video_depth_anything.npu_ops import NpuMatMulExecutor
 
             self._npu_mm = NpuMatMulExecutor(use_bf16_out=True)
+            self._prewarm_npu_weights()
+
+    def _prewarm_npu_weights(self) -> None:
+        if self._npu_mm is None:
+            return
+        w = self.weights
+        convs: list[ConvLayerWeights] = [
+            w.conv0,
+            w.conv_last,
+            w.conv_lr16x,
+            w.conv_lr8x,
+            w.tohr_enc2x,
+            w.conv_enc2x,
+            w.tohr_enc4x,
+            w.conv_enc4x,
+            *w.conv_hr4x,
+            *w.conv_hr2x,
+            w.conv_lr4x,
+            w.conv_f2x,
+            w.conv_f0,
+            w.conv_f1,
+        ]
+        for blk in w.blocks:
+            if blk.pw is not None:
+                convs.append(blk.pw)
+            convs.append(blk.dw)
+            convs.append(blk.pw_linear)
+        for cw in convs:
+            c_out = int(cw.weight_2d.shape[0])
+            if c_out < 16:
+                continue
+            if cw.kh == 1 and cw.kw == 1 and cw.stride == 1 and cw.padding == 0:
+                self._npu_mm.prewarm_weight(self._wt(cw.weight_2d))
+            elif (cw.kh, cw.kw) in ((3, 3), (5, 5)):
+                w_kykxc, w_ck = self._wkxk(cw)
+                self._npu_mm.prewarm_weight(w_kykxc)
+                self._npu_mm.prewarm_weight(w_ck)
 
     def _wt(self, weight_2d: np.ndarray) -> np.ndarray:
         wid = id(weight_2d)

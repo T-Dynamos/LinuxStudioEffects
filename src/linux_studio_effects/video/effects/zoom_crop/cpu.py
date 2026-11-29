@@ -34,16 +34,15 @@ class ZoomCropEffect(FrameEffect):
         if self.zoom <= 1.0:
             return frame
         pixel_format = ctx.pixel_format if ctx else ("YUYV" if frame.ndim == 3 and frame.shape[2] == 4 else "RGB3")
-        image = frame_to_channels(frame, pixel_format)
-        h, w = image.shape[:2]
-        effect_width = ctx.width if ctx and is_yuv422(pixel_format) else w
-        if self._y_idx is None or self._x_idx is None or len(self._y_idx) != h or len(self._x_idx) != w:
-            self.setup(effect_width, h, ctx.fps if ctx else 30.0)
-        assert self._y_idx is not None and self._x_idx is not None
-        if len(self._x_idx) != w:
-            self.setup(effect_width, h, ctx.fps if ctx else 30.0)
-        result = np.ascontiguousarray(image[self._y_idx[:, None], self._x_idx])
-        return channels_to_frame(result, pixel_format)
+        h = frame.shape[0]
+        w = frame.shape[1] * 2 if is_yuv422(pixel_format) else frame.shape[1]
+        crop_w = max(2, int(round(w / self.zoom)))
+        crop_h = max(2, int(round(h / self.zoom)))
+        x0 = (w - crop_w) // 2
+        y0 = (h - crop_h) // 2
+        from ...kivy_compositor import get_kivy_compositor
+
+        return get_kivy_compositor().composite_crop_resize(frame, pixel_format, x0, y0, crop_w, crop_h, w, h)
 
     def teardown(self) -> None:
         self._y_idx = None

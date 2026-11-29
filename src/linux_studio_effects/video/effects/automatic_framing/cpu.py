@@ -396,24 +396,9 @@ class AutomaticFramingEffect(FrameEffect):
         if crop_w >= w and crop_h >= h:
             return np.ascontiguousarray(frame, dtype=np.uint8)
 
-        if crop_w <= w and crop_h <= h and w * h >= 128_000:
-            fast_pyav = pyav_crop_resize_native(frame, x0, y0, crop_w, crop_h, h, w, fmt)
-            if fast_pyav is not None:
-                return fast_pyav
+        from ...kivy_compositor import get_kivy_compositor
 
-        if yuv:
-            fast_yuyv = crop_bilinear_resize_yuyv_u8_fast(frame, x0, y0, crop_w, crop_h, h, w, fmt)
-            if fast_yuyv is not None:
-                return fast_yuyv
-        else:
-            fast_rgb = crop_bilinear_resize_rgb_u8_fast(frame, x0, y0, crop_w, crop_h, h, w)
-            if fast_rgb is not None:
-                return fast_rgb
-
-        channels = frame_to_channels(frame, fmt)
-        cropped = channels[y0 : y0 + crop_h, x0 : x0 + crop_w]
-        resized = resize_hwc_u8(cropped, h, w)
-        return channels_to_frame(resized, fmt)
+        return get_kivy_compositor().composite_crop_resize(frame, fmt, x0, y0, crop_w, crop_h, w, h)
 
     def process(self, frame: np.ndarray, ctx: FrameContext | None = None) -> np.ndarray:
         pixel_format = (

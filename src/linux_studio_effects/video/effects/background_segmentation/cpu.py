@@ -346,48 +346,27 @@ class BackgroundSegmentationEffect(FrameEffect):
         alpha_full = self._refine_alpha(alpha_raw, frame, fmt)
         self.last_alpha = alpha_full
 
-        if self.mode == "matte":
-            a_u8 = np.clip(np.round(alpha_full * np.float32(255.0)), 0, 255).astype(np.uint8)
-            if is_yuv422(fmt):
-                out_yuv = np.empty_like(frame)
-                if fmt == "UYVY":
-                    out_yuv[:, :, 0] = 128
-                    out_yuv[:, :, 1] = a_u8[:, 0::2]
-                    out_yuv[:, :, 2] = 128
-                    out_yuv[:, :, 3] = a_u8[:, 1::2]
-                else:
-                    out_yuv[:, :, 0] = a_u8[:, 0::2]
-                    out_yuv[:, :, 1] = 128
-                    out_yuv[:, :, 2] = a_u8[:, 1::2]
-                    out_yuv[:, :, 3] = 128
-                return out_yuv
-            return np.repeat(a_u8[:, :, None], 3, axis=2)
+        if self.mode == "blur" and self.blur_strength <= 0.0:
+            return np.ascontiguousarray(frame, dtype=np.uint8)
 
-        if self.mode == "blur":
-            if self.blur_strength <= 0.0:
-                return np.ascontiguousarray(frame, dtype=np.uint8)
-            s_top = self._build_blur_pyramid_hw4(frame, fmt, alpha_full)
-            fused = unpremul_upsample_bg_composite(frame, fmt, s_top, alpha_full, self.blur_strength)
-            if fused is not None:
-                return fused
-            h, w = alpha_full.shape
-            l0 = np.ascontiguousarray(frame_to_channels(frame, fmt), dtype=np.uint8)
-            bg_ch = vda_host_ops.unpremul_resize_hw4_to_rgb_u8(s_top, h, w)
-            blend_alpha = alpha_full
-            if self.blur_strength < 1.0:
-                blend_alpha = np.clip(np.float32(1.0) - np.float32(self.blur_strength) * (np.float32(1.0) - alpha_full), 0.0, 1.0)
-            return channels_to_frame(alpha_composite_bg_u8(l0, bg_ch, blend_alpha), fmt)
-
-        l0 = np.ascontiguousarray(frame_to_channels(frame, fmt), dtype=np.uint8)
-        h, w, _ = l0.shape
+        h, w = alpha_full.shape
+        bg_channels: np.ndarray | None = None
         if self.mode == "image":
-            bg_ch = self._get_image_bg_channels(h, w, fmt)
-            out_ch = alpha_composite_bg_u8(l0, bg_ch, alpha_full)
-        else:
-            bg_ch = self._get_color_bg_channels(h, w, fmt)
-            out_ch = alpha_composite_bg_u8(l0, bg_ch, alpha_full)
+            bg_channels = self._get_image_bg_channels(h, w, fmt)
+        elif self.mode == "color":
+            bg_channels = self._get_color_bg_channels(h, w, fmt)
 
-        return channels_to_frame(out_ch, fmt)
+        from ...kivy_compositor import get_kivy_compositor
+
+        return get_kivy_compositor().composite_background(
+            frame,
+            alpha_full,
+            fmt,
+            mode=self.mode,
+            blur_strength=self.blur_strength,
+            bg_channels=bg_channels,
+            bg_color=self.background_color,
+        )
 
     def process(self, frame: np.ndarray, ctx: FrameContext | None = None) -> np.ndarray:
         pixel_format = (

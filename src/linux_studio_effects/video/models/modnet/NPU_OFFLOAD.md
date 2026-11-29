@@ -10,7 +10,7 @@ At `max_size=256`, **51 of 52 dense convolutions** in `ModnetModel` execute on t
 
 ```mermaid
 flowchart TD
-    RGB["Input uint8 RGB (H, W, 3)"] --> PREP["preprocess(): PyAV/AVX-512 resize -> NCHW f32 [-1, 1]"]
+    RGB["Input uint8 RGB (H, W, 3)"] --> PREP["preprocess(): host_ops.resize_hwc_u8 -> NCHW f32 [-1, 1]"]
     PREP --> CONV0["conv0: 3->32, 3x3 s=2 (CPU AVX-512, c_in=3)"]
 
     subgraph BB["MobileNetV2 Backbone (17 InvertedResidual Blocks + conv_last)"]
@@ -75,13 +75,12 @@ flowchart TD
     CHK_KXK -- "3x3 s=2 p=1 AND m >= 512" --> NPU_3S2["NPU: conv2d_3x3_s2_p1_nchw()"]
     CHK_KXK -- Other --> CPU
 
-    NPU_1X1 --> TAIL{"has_inorm / relu6?"}
+    NPU_1X1 --> TAIL{"has_inorm?"}
     NPU_3S1 --> TAIL
     NPU_5S1 --> TAIL
     NPU_3S2 --> TAIL
     TAIL -- "has_inorm=True" --> IBN["host_ops.ibnorm_tail_relu (AVX-512)"]
-    TAIL -- "relu_mode='relu6'" --> R6["np.clip(y, 0, 6)"]
-    TAIL -- "relu_mode='relu' or None" --> DONE["Return NCHW f32 (bias + ReLU fused on host epilogue)"]
+    TAIL -- "has_inorm=False" --> DONE["Return NCHW f32 (bias + ReLU/ReLU6 fused on host epilogue)"]
 ```
 
 ---
@@ -89,11 +88,11 @@ flowchart TD
 ## 3. Inside NPU1 Execution (`NpuMatMulExecutor`)
 
 ### 3.1 Dual 16-Core AIE2 MatMul Designs (`_build_matmul_design`)
-`NpuMatMulExecutor` compiles and caches two 16-core `4x4` (`_NROWS=4, _NCOLS=4`, tile `_TM=32, _TK=64, _TN=32`) `DispatchTime[M, K, N]` IRON xclbins, selecting between them dynamically per layer:
+`ModnetModel` initializes `NpuMatMulExecutor(use_bf16_out=True)` and pre-uploads all weight matrices at construction (`_prewarm_npu_weights()`). `NpuMatMulExecutor` compiles and caches 16-core `4x4` (`_NROWS=4, _NCOLS=4`, tile `_TM=32, _TK=64, _TN=32`) `DispatchTime[M, K, N, act_mode]` IRON xclbins (`kernels.mm` + `kernels.mm_activation_epilogue` + `kernels.convert_copy`), selecting dynamically per layer:
 
 ```mermaid
 flowchart LR
-    SHAPE["Layer (M, K, N)"] --> COND{"N <= 96 AND M > 384?"}
+    SHAPE["Layer (M, K, N)"] --> COND{"allow_narrow AND\nN <= 128 AND M > 384?"}
     COND -- Yes --> NARROW["narrow_n XCLBIN: M_align=512, N_align=32\n(4 rows x 4 cols all work on M-tiles;\nideal for conv_f0 N=16->32, conv_hr*, conv_lr*)"]
     COND -- No --> WHOLE["whole_array XCLBIN: M_align=128, N_align=128\n(4x4 2D grid across M and N;\nideal for 1x1 N=144..1280)"]
 ```
@@ -102,16 +101,16 @@ flowchart LR
 ```mermaid
 flowchart LR
     X["NCHW f32 (1, C_in, H, W)"] --> PACK
-    subgraph PACK["Host AVX-512 Prep (Uncached XRT BO Write)"]
+    subgraph PACK["Host AVX-512 Prep (Direct Write into XRT BO)"]
         direction TB
         P1["1x1: f32_transpose_to_bf16_pad -> (M_pad, K_pad) bf16"]
         P2["3x3 s=1 p=1: im2col_3x3_s1_p1_kykxc_bf16_pad -> (M_pad, 9*C_in_pad) bf16"]
-        P3["5x5 / 3x3 s=2: _im2col_kxk_kykxc_bf16_pad -> (M_pad, k*k*C_in_pad) bf16"]
+        P3["5x5 / 3x3 s=2: host_ops.im2col_kxk_kykxc_bf16_pad -> (M_pad, k*k*C_in_pad) bf16"]
     end
     PACK --> DMA["XRT BO Sync + Direct ERT Dispatch"]
-    W["Cached Weight BO (K_pad, N_pad) bf16"] --> DMA
-    DMA --> AIE["16-Core AIE2 MatMul (fp32 L1 accum -> bf16/f32 out)"]
-    AIE --> UNPACK["bf16_unpad_transpose_bias_relu -> NCHW f32 (1, C_out, OH, OW)"]
+    W["Prewarmed Weight BO (K_pad, N_pad) bf16"] --> DMA
+    DMA --> AIE["16-Core AIE2 MatMul (fp32 L1 accum + optional epilogue -> bf16 out)"]
+    AIE --> UNPACK["bf16_unpad_transpose_bias_relu(..., apply_relu=0|1|2) -> NCHW f32 (1, C_out, OH, OW)"]
 ```
 
 ### 3.3 Custom AIE2 C++ Kernels (`npu_kernels.py` & `npu_ops.py`)
@@ -122,15 +121,12 @@ Additional AIE2 SIMD kernels (`<aie_api/aie.hpp>`) and zero-copy BO primitives a
 
 ---
 
-## 4. Measured Performance & NPU Utilization
+## 4. Measured Performance
 
-Measured on **AMD RyzenAI-npu1 (`0000:c4:00.1`, 4/5 columns active)** with `OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 LSE_THREADS=1`:
+Measured with `.ironenv/bin/python scripts/benchmark_backends.py --warmup 2 --iters 5` on AMD Ryzen AI Phoenix (`780M` Vulkan GPU via `ncnn`, `AVX-512` CPU, `RyzenAI-npu1` NPU):
 
-| Metric | Value | Notes |
-| --- | --- | --- |
-| **Est. NPU Array Usage** (`scripts/npu_usage.py`) | **62.5%** | **~78.1% active-partition duty** across 4/5 columns |
-| **NPU Command Throughput** | **520.9 cmd/s** | `+455` commands in `0.87s`, `err=0` |
-| **MODNet `max_size=256` (NPU)** | **97.45 ms** | `51.0` dispatches/infer, `npu_ms=56.57`, `copy_ms=29.82`, `pearson_r=0.999104` |
-| **MODNet `max_size=256` Decoder** | **44.41 ms** vs 85.04 ms CPU | **1.92x faster** than AVX-512 CPU decoder |
-| **MODNet `max_size=384` (NPU)** | **216.35 ms** vs 252.98 ms CPU | `52.0` dispatches/infer, `npu_ms=86.97`, `pearson_r=0.999427` |
-| **1080p YUYV `background_segmentation`** | **8.39 ms** | `119 FPS` frame compositing with async NPU matte |
+| Quality Preset | GPU (`ncnn`) | CPU (`AVX-512`) | NPU1 | RMSE (NPU vs CPU) |
+| --- | --- | --- | --- | --- |
+| **`fast` (`160px`)** | `7.99 ms` (`125.2/s`) | `22.99 ms` (`43.5/s`) | **`52.68 ms` (`19.0/s`)** | `0.00071` |
+| **`balanced` (`256px`)** | `10.46 ms` (`95.6/s`) | `39.27 ms` (`25.5/s`) | **`94.14 ms` (`10.6/s`)** | `0.00064` |
+| **`high` (`384px`)** | `15.68 ms` (`63.8/s`) | `94.71 ms` (`10.6/s`) | **`157.56 ms` (`6.3/s`)** | `0.00065` |

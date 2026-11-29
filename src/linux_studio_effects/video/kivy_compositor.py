@@ -119,16 +119,30 @@ void main(void) {
 
 _SHADER_BG_BLUR_COMPOSITE = """
 $HEADER$
-uniform sampler2D u_bg;
+uniform sampler2D u_l1;
+uniform sampler2D u_l2;
+uniform sampler2D u_l3;
 uniform sampler2D u_alpha;
 uniform float u_strength;
 void main(void) {
     vec3 fg = texture2D(texture0, tex_coord0).rgb;
-    vec4 bg4 = texture2D(u_bg, tex_coord0);
-    vec3 bg = bg4.rgb / max(bg4.a, 1e-4);
     float a = clamp(texture2D(u_alpha, tex_coord0).r, 0.0, 1.0);
-    float blend_a = clamp(1.0 - u_strength * (1.0 - a), 0.0, 1.0);
-    gl_FragColor = vec4(mix(bg, fg, blend_a), 1.0);
+    vec4 b1 = texture2D(u_l1, tex_coord0);
+    vec4 b2 = texture2D(u_l2, tex_coord0);
+    vec4 b3 = texture2D(u_l3, tex_coord0);
+    vec3 c1 = b1.rgb / max(b1.a, 1e-4);
+    vec3 c2 = b2.rgb / max(b2.a, 1e-4);
+    vec3 c3 = b3.rgb / max(b3.a, 1e-4);
+    float s = clamp(u_strength, 0.0, 2.0);
+    vec3 bg;
+    if (s <= 0.35) {
+        bg = mix(fg, c1, s / 0.35);
+    } else if (s <= 0.70) {
+        bg = mix(c1, c2, (s - 0.35) / 0.35);
+    } else {
+        bg = mix(c2, c3, clamp((s - 0.70) / 0.30, 0.0, 1.0));
+    }
+    gl_FragColor = vec4(mix(bg, fg, a), 1.0);
 }
 """
 
@@ -534,6 +548,7 @@ class KivyOffscreenCompositor:
         *,
         mode: str,
         blur_strength: float = 1.0,
+        blur_passes: tuple[int, int, int] = (3, 6, 12),
         bg_channels: np.ndarray | None = None,
         bg_color: tuple[int, int, int] = (0, 0, 0),
     ) -> np.ndarray:
@@ -558,24 +573,38 @@ class KivyOffscreenCompositor:
             if mode == "blur":
                 hw1, hh1 = max(4, w // 2), max(4, h // 2)
                 hw2, hh2 = max(4, hw1 // 2), max(4, hh1 // 2)
+                l3_div = 8 if blur_strength > 1.25 else 4
+                hw3, hh3 = max(4, hw2 // l3_div), max(4, hh2 // l3_div)
+
                 p_fbo, p_rect, p_binds = self._gl.get_fbo("bg_premul", hw1, hh1, _SHADER_PREMUL_INV_ALPHA, extra_bindings=1, float16=True)
                 p_binds[0].texture = alpha_tex
                 p_rect.texture = fg_tex
                 p_fbo["u_alpha"] = 1
                 p_fbo.draw()
 
-                ds_fbo, ds_rect, _ = self._gl.get_fbo("bg_ds", hw2, hh2, _SHADER_PASSTHROUGH, float16=True)
-                ds_rect.texture = p_fbo.texture
-                ds_fbo.draw()
+                l1_tex = self._gaussian_blur_gl("bg_l1", p_fbo.texture, hw1, hh1, passes=blur_passes[0], float16=True)
 
-                bg_blur_tex = self._gaussian_blur_gl("bg_blur", ds_fbo.texture, hw2, hh2, passes=2, float16=True)
+                ds2_fbo, ds2_rect, _ = self._gl.get_fbo("bg_ds2", hw2, hh2, _SHADER_PASSTHROUGH, float16=True)
+                ds2_rect.texture = l1_tex
+                ds2_fbo.draw()
+                l2_tex = self._gaussian_blur_gl("bg_l2", ds2_fbo.texture, hw2, hh2, passes=blur_passes[1], float16=True)
 
-                c_fbo, c_rect, c_binds = self._gl.get_fbo("bg_comp_blur", w, h, _SHADER_BG_BLUR_COMPOSITE, extra_bindings=2)
-                c_binds[0].texture = bg_blur_tex
-                c_binds[1].texture = alpha_tex
+                ds3_fbo, ds3_rect, _ = self._gl.get_fbo("bg_ds3", hw3, hh3, _SHADER_PASSTHROUGH, float16=True)
+                ds3_rect.texture = l2_tex
+                ds3_fbo.draw()
+                l3_passes = max(blur_passes[2], int(round(blur_passes[2] * max(1.0, blur_strength))))
+                l3_tex = self._gaussian_blur_gl("bg_l3", ds3_fbo.texture, hw3, hh3, passes=l3_passes, float16=True)
+
+                c_fbo, c_rect, c_binds = self._gl.get_fbo("bg_comp_blur", w, h, _SHADER_BG_BLUR_COMPOSITE, extra_bindings=4)
+                c_binds[0].texture = l1_tex
+                c_binds[1].texture = l2_tex
+                c_binds[2].texture = l3_tex
+                c_binds[3].texture = alpha_tex
                 c_rect.texture = fg_tex
-                c_fbo["u_bg"] = 1
-                c_fbo["u_alpha"] = 2
+                c_fbo["u_l1"] = 1
+                c_fbo["u_l2"] = 2
+                c_fbo["u_l3"] = 3
+                c_fbo["u_alpha"] = 4
                 c_fbo["u_strength"] = float(blur_strength)
                 c_fbo.draw()
                 return self._readback_fbo_gl(c_fbo, fmt, w, h)

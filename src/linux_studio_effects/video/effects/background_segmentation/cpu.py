@@ -27,9 +27,9 @@ from ...virtual_cam import encode_rgb_frame, encode_rgb_to_yuyv, resize_rgb
 from ..base import ComputeDevice, FrameContext, FrameEffect
 
 _QUALITY_PRESETS: dict[str, dict[str, object]] = {
-    "fast": {"max_size": 256, "blur_passes": (1, 2, 4)},
-    "balanced": {"max_size": 384, "blur_passes": (2, 4, 6)},
-    "high": {"max_size": 512, "blur_passes": (3, 6, 8)},
+    "fast": {"max_size": 256, "blur_passes": (2, 4, 8)},
+    "balanced": {"max_size": 384, "blur_passes": (3, 6, 12)},
+    "high": {"max_size": 512, "blur_passes": (4, 8, 16)},
 }
 
 
@@ -155,8 +155,8 @@ class BackgroundSegmentationEffect(FrameEffect):
             self._color_channels_cache.clear()
         if "blur_strength" in params:
             val = float(params["blur_strength"])  # type: ignore[arg-type]
-            if not 0.0 <= val <= 1.0:
-                raise ValueError(f"blur_strength must be in [0, 1], got {val}")
+            if not 0.0 <= val <= 2.0:
+                raise ValueError(f"blur_strength must be in [0, 2], got {val}")
             self.blur_strength = val
         if "blur_passes" in params:
             passes = tuple(int(p) for p in params["blur_passes"])  # type: ignore[union-attr]
@@ -328,19 +328,13 @@ class BackgroundSegmentationEffect(FrameEffect):
         self._color_channels_cache[key] = bg_ch
         return bg_ch
 
-    def apply_alpha_background(
+    def _composite_refined_alpha(
         self,
         frame: np.ndarray,
-        alpha_raw: np.ndarray,
-        *,
-        pixel_format: str | None = None,
+        alpha_full: np.ndarray,
+        fmt: str,
     ) -> np.ndarray:
-        """Composite segmented foreground onto blurred, image, color, or matte output in native format."""
-        fmt = (pixel_format or ("YUYV" if frame.ndim == 3 and frame.shape[-1] == 4 else "RGB3")).upper()
-        if fmt not in NATIVE_PIXEL_FORMATS:
-            raise ValueError(f"Unsupported pixel format {fmt!r}; expected one of {NATIVE_PIXEL_FORMATS}")
-
-        alpha_full = self._refine_alpha(alpha_raw, frame, fmt)
+        """Composite segmented foreground using an already-refined full-resolution alpha matte."""
         self.last_alpha = alpha_full
 
         if self.mode == "blur" and self.blur_strength <= 0.0:
@@ -361,9 +355,25 @@ class BackgroundSegmentationEffect(FrameEffect):
             fmt,
             mode=self.mode,
             blur_strength=self.blur_strength,
+            blur_passes=self.blur_passes,
             bg_channels=bg_channels,
             bg_color=self.background_color,
         )
+
+    def apply_alpha_background(
+        self,
+        frame: np.ndarray,
+        alpha_raw: np.ndarray,
+        *,
+        pixel_format: str | None = None,
+    ) -> np.ndarray:
+        """Composite segmented foreground onto blurred, image, color, or matte output in native format."""
+        fmt = (pixel_format or ("YUYV" if frame.ndim == 3 and frame.shape[-1] == 4 else "RGB3")).upper()
+        if fmt not in NATIVE_PIXEL_FORMATS:
+            raise ValueError(f"Unsupported pixel format {fmt!r}; expected one of {NATIVE_PIXEL_FORMATS}")
+
+        alpha_full = self._refine_alpha(alpha_raw, frame, fmt)
+        return self._composite_refined_alpha(frame, alpha_full, fmt)
 
     def process(self, frame: np.ndarray, ctx: FrameContext | None = None) -> np.ndarray:
         pixel_format = (

@@ -280,6 +280,33 @@ class TuiTests(unittest.TestCase):
             self.assertIn(f"aesthetic_light:{dev}", banner_txt)
             self.assertIn("Effect lag vs video:", banner_txt)
 
+    def test_tui_selects_background_segmentation_auto_framing_and_controls(self) -> None:
+        args = _make_app_args(effect="mirror", device="cpu", frames=4, blur_strength=1.0, input_size=None)
+
+        async def _drive() -> StudioEffectsApp:
+            app = StudioEffectsApp(args)
+            async with app.run_test(size=(140, 48)) as pilot:
+                await pilot.pause(0.3)
+                await pilot.press("6")
+                await pilot.pause(0.1)
+                app.query_one("#bg_color").scroll_visible(animate=False)
+                await pilot.pause(0.05)
+                await pilot.click("#bg_color")
+                await pilot.click("#zoom_inc")
+                app.query_one("#blur_inc").scroll_visible(animate=False)
+                await pilot.pause(0.05)
+                await pilot.click("#blur_inc")
+                await pilot.pause(0.25)
+            return app
+
+        app = asyncio.run(_drive())
+        self.assertEqual(app._effect_name, "background_segmentation_auto_framing")
+        self.assertEqual(app._bg_mode, "color")
+        self.assertAlmostEqual(app._max_zoom, 2.2, places=2)
+        self.assertAlmostEqual(app._blur_strength, 1.1, places=2)
+        assert app._controller is not None
+        self.assertEqual(app._controller.name, "background_segmentation_auto_framing")
+
 
 if __name__ == "__main__":
     unittest.main()

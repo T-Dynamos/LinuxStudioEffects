@@ -192,6 +192,7 @@ _EFFECT_CHOICES = (
     "aesthetic_light",
     "portrait_light",
     "background_segmentation",
+    "background_segmentation_auto_framing",
     "automatic_framing",
     "mirror",
     "passthrough",
@@ -519,6 +520,7 @@ class StudioEffectsApp(App[None]):
         Binding("3", "select_effect('portrait_light')", "PortraitLight"),
         Binding("4", "select_effect('background_segmentation')", "BGSeg"),
         Binding("5", "select_effect('automatic_framing')", "Framing"),
+        Binding("6", "select_effect('background_segmentation_auto_framing')", "BG+Frame"),
     ]
 
     def __init__(self, args: argparse.Namespace) -> None:
@@ -642,7 +644,7 @@ class StudioEffectsApp(App[None]):
                 depth_interval_s=self.args.interval,
             )
             if eff == "portrait_blur":
-                opts.update(blur_strength=self._blur_strength, dof_range=self._dof_range)
+                opts.update(blur_strength=min(1.0, self._blur_strength), dof_range=self._dof_range)
                 if self._device in ("auto", "npu") and self.args.cpu_composite:
                     opts["use_npu_composite"] = False
             elif eff == "portrait_light":
@@ -659,7 +661,7 @@ class StudioEffectsApp(App[None]):
                     intensity=self._intensity,
                     show_light_ball=self._show_light_ball,
                 )
-        elif eff in ("background_segmentation", "automatic_framing"):
+        elif eff in ("background_segmentation", "automatic_framing", "background_segmentation_auto_framing"):
             _, _, modnet_sz, _ = _QUALITY_LEVELS[self._quality_level]
             opts.update(
                 quality=self._quality,
@@ -669,8 +671,15 @@ class StudioEffectsApp(App[None]):
             )
             if eff == "background_segmentation":
                 opts.update(mode=self._bg_mode, blur_strength=self._blur_strength, async_matte=use_async)
-            else:
+            elif eff == "automatic_framing":
                 opts.update(max_zoom=self._max_zoom, async_tracking=use_async)
+            else:
+                opts.update(
+                    mode=self._bg_mode,
+                    blur_strength=self._blur_strength,
+                    max_zoom=self._max_zoom,
+                    async_matte=use_async,
+                )
         return create_effect(eff, device=self._device, **opts)
 
     def _log(self, msg: str) -> None:
@@ -969,8 +978,9 @@ class StudioEffectsApp(App[None]):
             if self._controller and self._effect_name in ("aesthetic_light", "portrait_light"):
                 self._controller.update_params(intensity=self._intensity)
         elif bid in ("blur_dec", "blur_inc"):
-            self._blur_strength = round(max(0.0, min(1.0, self._blur_strength + (-0.1 if bid == "blur_dec" else 0.1))), 2)
-            if self._controller and self._effect_name in ("portrait_blur", "background_segmentation"):
+            max_blur = 2.0 if self._effect_name in ("background_segmentation", "background_segmentation_auto_framing") else 1.0
+            self._blur_strength = round(max(0.0, min(max_blur, self._blur_strength + (-0.1 if bid == "blur_dec" else 0.1))), 2)
+            if self._controller and self._effect_name in ("portrait_blur", "background_segmentation", "background_segmentation_auto_framing"):
                 self._controller.update_params(blur_strength=self._blur_strength)
         elif bid in ("dof_dec", "dof_inc"):
             self._dof_range = round(max(0.05, min(0.8, self._dof_range + (-0.05 if bid == "dof_dec" else 0.05))), 2)
@@ -978,12 +988,12 @@ class StudioEffectsApp(App[None]):
                 self._controller.update_params(dof_range=self._dof_range)
         elif bid.startswith("bg_"):
             self._bg_mode = bid.removeprefix("bg_")
-            if self._controller and self._effect_name == "background_segmentation":
+            if self._controller and self._effect_name in ("background_segmentation", "background_segmentation_auto_framing"):
                 self._controller.update_params(mode=self._bg_mode)
                 self._log(f"Segmentation mode -> {self._bg_mode}")
         elif bid in ("zoom_dec", "zoom_inc"):
             self._max_zoom = round(max(1.0, min(3.0, self._max_zoom + (-0.2 if bid == "zoom_dec" else 0.2))), 2)
-            if self._controller and self._effect_name == "automatic_framing":
+            if self._controller and self._effect_name in ("automatic_framing", "background_segmentation_auto_framing"):
                 self._controller.update_params(max_zoom=self._max_zoom)
         elif bid.startswith("res_"):
             self._in_size = _parse_size(bid.removeprefix("res_"))

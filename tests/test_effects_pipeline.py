@@ -137,7 +137,13 @@ class EffectsUnitTests(unittest.TestCase):
 
         frame = np.random.default_rng(42).integers(0, 256, size=(120, 160, 3), dtype=np.uint8)
         for name, factory in BUILTIN_EFFECTS.items():
-            if name.startswith(("portrait_blur", "background_segmentation", "automatic_framing", "portrait_light", "aesthetic_light")):
+            if name.startswith((
+            "portrait_blur",
+            "background_segmentation",
+            "automatic_framing",
+            "portrait_light",
+            "aesthetic_light",
+        )):
                 continue
             try:
                 eff = factory()
@@ -254,6 +260,7 @@ class EffectsUnitTests(unittest.TestCase):
         self.assertNotIn("video_depth", catalog)
         self.assertEqual(catalog["portrait_blur"], ("cpu", "gpu", "npu"))
         self.assertEqual(catalog["background_segmentation"], ("cpu", "gpu", "npu"))
+        self.assertEqual(catalog["background_segmentation_auto_framing"], ("cpu", "gpu", "npu"))
         self.assertEqual(catalog["automatic_framing"], ("cpu", "gpu", "npu"))
         self.assertEqual(catalog["portrait_light"], ("cpu", "gpu", "npu"))
         self.assertEqual(catalog["aesthetic_light"], ("cpu", "gpu", "npu"))

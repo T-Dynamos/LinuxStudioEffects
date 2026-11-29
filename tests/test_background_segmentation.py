@@ -25,6 +25,12 @@ from linux_studio_effects.video.effects.background_segmentation.cpu import (
 from linux_studio_effects.video.effects.background_segmentation.npu import (
     BackgroundSegmentationEffect as NpuBackgroundSegmentationEffect,
 )
+from linux_studio_effects.video.effects.background_segmentation_auto_framing.cpu import (
+    BackgroundSegmentationAutoFramingEffect as CpuBgSegAutoFramingEffect,
+)
+from linux_studio_effects.video.effects.background_segmentation_auto_framing.npu import (
+    BackgroundSegmentationAutoFramingEffect as NpuBgSegAutoFramingEffect,
+)
 from linux_studio_effects.video.effects.mirror.cpu import MirrorEffect
 from linux_studio_effects.video.models.modnet import (
     ModnetModel,
@@ -120,6 +126,12 @@ class ModnetUnitTests(unittest.TestCase):
         rgb = rng.integers(0, 256, size=(64, 96, 3), dtype=np.uint8)
         eff_zero.setup(96, 64, 30.0)
         np.testing.assert_array_equal(eff_zero.process(rgb, FrameContext(1, 0.0, 96, 64, 30.0)), rgb)
+        eff_zero.set_params(blur_strength=2.0)
+        out_max = eff_zero.process(rgb, FrameContext(2, 0.033, 96, 64, 30.0))
+        self.assertEqual(out_max.shape, rgb.shape)
+        self.assertEqual(out_max.dtype, np.uint8)
+        with self.assertRaises(ValueError):
+            eff_zero.set_params(blur_strength=2.5)
         eff_zero.teardown()
 
         # Verify image path loading via PyAV on disk PNG
@@ -224,6 +236,92 @@ class BackgroundSegmentationNpuTests(unittest.TestCase):
         corr = float(np.corrcoef(cpu_eff.last_result.alpha.ravel(), npu_eff.last_result.alpha.ravel())[0, 1])
         self.assertGreater(corr, 0.99)
         self.assertEqual(cpu_out.shape, npu_out.shape)
+
+
+class BackgroundSegmentationAutoFramingTests(unittest.TestCase):
+    """Tests for single-model background_segmentation_auto_framing effect."""
+
+    def test_single_model_update_drives_both_segmentation_and_framing(self) -> None:
+        cfg = get_modnet_config("webcam", max_size=128)
+        weights = create_synthetic_weights(cfg, seed=23)
+        rng = np.random.default_rng(23)
+
+        eff = CpuBgSegAutoFramingEffect(
+            max_size=128,
+            weights=weights,
+            mode="color",
+            background_color=(10, 220, 30),
+            blur_strength=2.0,
+            max_zoom=2.0,
+            async_matte=False,
+        )
+        eff.setup(160, 120, 30.0)
+        try:
+            assert eff._model is not None
+            orig_infer = eff._model.infer
+            infer_calls = 0
+
+            def _counting_infer(img: np.ndarray):
+                nonlocal infer_calls
+                infer_calls += 1
+                return orig_infer(img)
+
+            eff._model.infer = _counting_infer  # type: ignore[method-assign]
+
+            frame_rgb = rng.integers(0, 256, size=(120, 160, 3), dtype=np.uint8)
+            for idx in range(3):
+                out = eff.process(frame_rgb, FrameContext(idx + 1, idx / 30.0, 160, 120, 30.0, pixel_format="RGB3"))
+                self.assertEqual(out.shape, frame_rgb.shape)
+                self.assertEqual(out.dtype, np.uint8)
+
+            self.assertEqual(infer_calls, 3)
+            self.assertEqual(eff.matte_updates, 3)
+            self.assertEqual(eff.tracker_updates, eff.matte_updates)
+
+            # Verify shared alpha_raw applies both crop/zoom and segmentation composite together.
+            eff.reset_tracking()
+            alpha_subject = np.zeros((64, 128), dtype=np.float32)
+            alpha_subject[16:56, 80:112] = 1.0
+            out_color = eff.apply_alpha_background(frame_rgb, alpha_subject, pixel_format="RGB3")
+            self.assertIsNotNone(eff.last_crop)
+            assert eff.last_crop is not None
+            self.assertLess(eff.last_crop[2], 160)
+            self.assertIsNotNone(eff.last_alpha)
+            assert eff.last_alpha is not None
+            # Corner pixel (background outside zoomed crop subject) picks up background_color
+            self.assertEqual(tuple(int(c) for c in out_color[0, 0]), (10, 220, 30))
+
+            # Verify max blur_strength=2.0 across YUYV native format
+            yuyv = rng.integers(0, 256, size=(120, 80, 4), dtype=np.uint8)
+            eff.set_params(mode="blur", blur_strength=2.0)
+            out_yuyv = eff.apply_alpha_background(yuyv, alpha_subject, pixel_format="YUYV")
+            self.assertEqual(out_yuyv.shape, yuyv.shape)
+            self.assertEqual(out_yuyv.dtype, np.uint8)
+        finally:
+            eff.teardown()
+
+    def test_npu_single_model_parity(self) -> None:
+        if not probe_npu().available:
+            self.skipTest("No AMD NPU available on this host")
+
+        cfg = get_modnet_config("webcam", max_size=256)
+        weights = create_synthetic_weights(cfg, seed=29)
+        rgb = np.random.default_rng(29).integers(0, 256, size=(120, 160, 3), dtype=np.uint8)
+
+        cpu_eff = CpuBgSegAutoFramingEffect(max_size=256, weights=weights, async_matte=False)
+        npu_eff = NpuBgSegAutoFramingEffect(max_size=256, weights=weights, async_matte=False)
+        try:
+            cpu_out = cpu_eff.process(rgb, FrameContext(1, 0.0, 160, 120, 30.0))
+            npu_out = npu_eff.process(rgb, FrameContext(1, 0.0, 160, 120, 30.0))
+        finally:
+            cpu_eff.teardown()
+            npu_eff.teardown()
+
+        assert cpu_eff.last_result is not None and npu_eff.last_result is not None
+        corr = float(np.corrcoef(cpu_eff.last_result.alpha.ravel(), npu_eff.last_result.alpha.ravel())[0, 1])
+        self.assertGreater(corr, 0.99)
+        self.assertEqual(cpu_out.shape, npu_out.shape)
+        self.assertEqual(npu_eff.matte_updates, npu_eff.tracker_updates)
 
 
 if __name__ == "__main__":

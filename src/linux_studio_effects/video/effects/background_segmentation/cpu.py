@@ -17,12 +17,9 @@ from ...models.modnet import (
     load_from_hf,
 )
 from ...models.modnet.host_ops import (
-    alpha_composite_bg_u8,
     bilinear_resize_clamp01,
-    downsample2x_bg_hw4_alpha,
     extract_luma_low,
     resize_hwc_u8,
-    unpremul_upsample_bg_composite,
 )
 from ...models.video_depth_anything import host_ops as vda_host_ops
 from ...pixels import NATIVE_PIXEL_FORMATS, channels_to_frame, frame_to_channels, is_yuv422

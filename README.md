@@ -4,13 +4,25 @@ Real-time camera AI effects for Linux, accelerated on **AMD Ryzen AI NPUs** via 
 
 ## Effects
 
-- `portrait_blur`: depth-aware bokeh blur (Video Depth Anything, `cpu` / `npu`)
-- `portrait_light`: 3D virtual key-light & exposure balancing with movable light ball (`cpu` / `npu`)
-- `aesthetic_light`: warm-white side/split key light & cool shadow fill with movable light ball (`cpu` / `npu`)
-- `background_segmentation`: MODNet portrait matting for blur, image, color, or matte output (`cpu` / `npu`)
-- `automatic_framing`: MODNet portrait tracking with smooth pan, crop, and zoom (`cpu` / `npu`)
+- `portrait_blur`: depth-aware bokeh blur (Video Depth Anything, `cpu` / `gpu` / `npu`)
+- `portrait_light`: 3D virtual key-light & exposure balancing with movable light ball (`cpu` / `gpu` / `npu`)
+- `aesthetic_light`: warm-white side/split key light & cool shadow fill with movable light ball (`cpu` / `gpu` / `npu`)
+- `background_segmentation`: MODNet portrait matting for blur, image, color, or matte output (`cpu` / `gpu` / `npu`)
+- `automatic_framing`: MODNet portrait tracking with smooth pan, crop, and zoom (`cpu` / `gpu` / `npu`)
+
+All compositing effects render through an offscreen Kivy FBO / GLSL shader pipeline (`gpu` inference uses `ncnn` Vulkan on AMD Radeon 780M).
 
 For NPU offload details, see [MODNet NPU Offload](src/linux_studio_effects/video/models/modnet/NPU_OFFLOAD.md) and [Video Depth Anything NPU Offload](src/linux_studio_effects/video/models/video_depth_anything/README.md).
+
+## Benchmarks
+
+![Backend Benchmark](scripts/benchmark_backends.png)
+
+Reproduce with:
+
+```bash
+.ironenv/bin/python scripts/benchmark_backends.py
+```
 
 ## Quickstart
 

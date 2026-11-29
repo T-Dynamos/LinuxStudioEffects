@@ -357,12 +357,17 @@ class _GlWorker:
 
             Window.hide()
             from kivy.graphics import BindTexture, ClearBuffers, ClearColor, Fbo, Rectangle
-            from kivy.graphics.opengl import GL_BLEND, glDisable
+            from kivy.graphics.opengl import GL_BLEND, GL_FLOAT, GL_RGBA, GL_TEXTURE_2D, glBindTexture, glDisable, glTexImage2D
             from kivy.graphics.texture import Texture
 
             glDisable(GL_BLEND)
             self._GL_BLEND = GL_BLEND
+            self._GL_TEXTURE_2D = GL_TEXTURE_2D
+            self._GL_RGBA = GL_RGBA
+            self._GL_FLOAT = GL_FLOAT
             self._glDisable = glDisable
+            self._glBindTexture = glBindTexture
+            self._glTexImage2D = glTexImage2D
             self._Fbo = Fbo
             self._Rectangle = Rectangle
             self._ClearColor = ClearColor
@@ -426,11 +431,16 @@ class _GlWorker:
         shader_fs: str,
         *,
         extra_bindings: int = 0,
+        float16: bool = False,
     ) -> tuple[Any, Any, list[Any]]:
-        fkey = (key, w, h, extra_bindings)
+        fkey = (key, w, h, extra_bindings, float16)
         entry = self._fbos.get(fkey)
         if entry is None:
             fbo = self._Fbo(size=(w, h), with_depthbuffer=False)
+            if float16:
+                self._glBindTexture(self._GL_TEXTURE_2D, fbo.texture.id)
+                self._glTexImage2D(self._GL_TEXTURE_2D, 0, 0x881A, w, h, 0, self._GL_RGBA, self._GL_FLOAT, b"\x00" * (w * h * 16))
+                self._glBindTexture(self._GL_TEXTURE_2D, 0)
             fbo.shader.fs = shader_fs
             bindings: list[Any] = []
             with fbo:
@@ -495,15 +505,15 @@ class KivyOffscreenCompositor:
             return self._readback_native_gl(fbo.texture, fmt, w, h)
         return np.frombuffer(fbo.texture.pixels, dtype=np.uint8).reshape(h, w, 4)[:, :, :3].copy()
 
-    def _gaussian_blur_gl(self, tag: str, src_tex: Any, w: int, h: int, passes: int) -> Any:
+    def _gaussian_blur_gl(self, tag: str, src_tex: Any, w: int, h: int, passes: int, *, float16: bool = False) -> Any:
         cur_tex = src_tex
         for i in range(max(1, passes)):
-            fh, rh, _ = self._gl.get_fbo(f"{tag}_h{i%2}", w, h, _SHADER_GAUSSIAN5)
+            fh, rh, _ = self._gl.get_fbo(f"{tag}_h{i%2}", w, h, _SHADER_GAUSSIAN5, float16=float16)
             rh.texture = cur_tex
             fh["u_step"] = (1.0 / float(max(w, 1)), 0.0)
             fh.draw()
 
-            fv, rv, _ = self._gl.get_fbo(f"{tag}_v{i%2}", w, h, _SHADER_GAUSSIAN5)
+            fv, rv, _ = self._gl.get_fbo(f"{tag}_v{i%2}", w, h, _SHADER_GAUSSIAN5, float16=float16)
             rv.texture = fh.texture
             fv["u_step"] = (0.0, 1.0 / float(max(h, 1)))
             fv.draw()
@@ -548,17 +558,17 @@ class KivyOffscreenCompositor:
             if mode == "blur":
                 hw1, hh1 = max(4, w // 2), max(4, h // 2)
                 hw2, hh2 = max(4, hw1 // 2), max(4, hh1 // 2)
-                p_fbo, p_rect, p_binds = self._gl.get_fbo("bg_premul", hw1, hh1, _SHADER_PREMUL_INV_ALPHA, extra_bindings=1)
+                p_fbo, p_rect, p_binds = self._gl.get_fbo("bg_premul", hw1, hh1, _SHADER_PREMUL_INV_ALPHA, extra_bindings=1, float16=True)
                 p_binds[0].texture = alpha_tex
                 p_rect.texture = fg_tex
                 p_fbo["u_alpha"] = 1
                 p_fbo.draw()
 
-                ds_fbo, ds_rect, _ = self._gl.get_fbo("bg_ds", hw2, hh2, _SHADER_PASSTHROUGH)
+                ds_fbo, ds_rect, _ = self._gl.get_fbo("bg_ds", hw2, hh2, _SHADER_PASSTHROUGH, float16=True)
                 ds_rect.texture = p_fbo.texture
                 ds_fbo.draw()
 
-                bg_blur_tex = self._gaussian_blur_gl("bg_blur", ds_fbo.texture, hw2, hh2, passes=2)
+                bg_blur_tex = self._gaussian_blur_gl("bg_blur", ds_fbo.texture, hw2, hh2, passes=2, float16=True)
 
                 c_fbo, c_rect, c_binds = self._gl.get_fbo("bg_comp_blur", w, h, _SHADER_BG_BLUR_COMPOSITE, extra_bindings=2)
                 c_binds[0].texture = bg_blur_tex
@@ -627,7 +637,7 @@ class KivyOffscreenCompositor:
             w2, h2 = max(4, w1 // 2), max(4, h1 // 2)
             w3, h3 = max(4, w2 // 4), max(4, h2 // 4)
 
-            p_fbo, p_rect, p_binds = self._gl.get_fbo("bk_premul", w1, h1, _SHADER_PREMUL_MASK, extra_bindings=1)
+            p_fbo, p_rect, p_binds = self._gl.get_fbo("bk_premul", w1, h1, _SHADER_PREMUL_MASK, extra_bindings=1, float16=True)
             p_binds[0].texture = coc_u_tex
             p_rect.texture = fg_tex
             p_fbo["u_mask"] = 1
@@ -635,17 +645,17 @@ class KivyOffscreenCompositor:
             p_fbo["u_scale"] = float(halo_suppression)
             p_fbo.draw()
 
-            l1_tex = self._gaussian_blur_gl("bk_l1", p_fbo.texture, w1, h1, blur_passes[0])
+            l1_tex = self._gaussian_blur_gl("bk_l1", p_fbo.texture, w1, h1, blur_passes[0], float16=True)
 
-            ds2_fbo, ds2_rect, _ = self._gl.get_fbo("bk_ds2", w2, h2, _SHADER_PASSTHROUGH)
+            ds2_fbo, ds2_rect, _ = self._gl.get_fbo("bk_ds2", w2, h2, _SHADER_PASSTHROUGH, float16=True)
             ds2_rect.texture = l1_tex
             ds2_fbo.draw()
-            l2_tex = self._gaussian_blur_gl("bk_l2", ds2_fbo.texture, w2, h2, blur_passes[1])
+            l2_tex = self._gaussian_blur_gl("bk_l2", ds2_fbo.texture, w2, h2, blur_passes[1], float16=True)
 
-            ds3_fbo, ds3_rect, _ = self._gl.get_fbo("bk_ds3", w3, h3, _SHADER_PASSTHROUGH)
+            ds3_fbo, ds3_rect, _ = self._gl.get_fbo("bk_ds3", w3, h3, _SHADER_PASSTHROUGH, float16=True)
             ds3_rect.texture = l2_tex
             ds3_fbo.draw()
-            l3_tex = self._gaussian_blur_gl("bk_l3", ds3_fbo.texture, w3, h3, blur_passes[2])
+            l3_tex = self._gaussian_blur_gl("bk_l3", ds3_fbo.texture, w3, h3, blur_passes[2], float16=True)
 
             c_fbo, c_rect, c_binds = self._gl.get_fbo("bk_comp", w, h, _SHADER_BOKEH_COMPOSITE, extra_bindings=4)
             c_binds[0].texture = l1_tex

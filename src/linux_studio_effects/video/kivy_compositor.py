@@ -85,8 +85,8 @@ $HEADER$
 uniform sampler2D u_alpha;
 void main(void) {
     vec3 c = texture2D(texture0, tex_coord0).rgb;
-    float a = texture2D(u_alpha, tex_coord0).r;
-    float w = clamp(((1.0 - a) - 0.02) * 10.0, 0.0, 1.0) * 0.999 + 0.001;
+    float a = clamp(texture2D(u_alpha, tex_coord0).r, 0.0, 1.0);
+    float w = smoothstep(0.05, 0.75, 1.0 - a) * 0.999 + 0.001;
     gl_FragColor = vec4(c * w, w);
 }
 """
@@ -125,8 +125,8 @@ uniform sampler2D u_l3;
 uniform sampler2D u_alpha;
 uniform float u_strength;
 void main(void) {
-    vec3 fg = texture2D(texture0, tex_coord0).rgb;
-    float a = clamp(texture2D(u_alpha, tex_coord0).r, 0.0, 1.0);
+    vec3 c0 = texture2D(texture0, tex_coord0).rgb;
+    float a = smoothstep(0.02, 0.98, clamp(texture2D(u_alpha, tex_coord0).r, 0.0, 1.0));
     vec4 b1 = texture2D(u_l1, tex_coord0);
     vec4 b2 = texture2D(u_l2, tex_coord0);
     vec4 b3 = texture2D(u_l3, tex_coord0);
@@ -134,15 +134,17 @@ void main(void) {
     vec3 c2 = b2.rgb / max(b2.a, 1e-4);
     vec3 c3 = b3.rgb / max(b3.a, 1e-4);
     float s = clamp(u_strength, 0.0, 2.0);
-    vec3 bg;
-    if (s <= 0.35) {
-        bg = mix(fg, c1, s / 0.35);
-    } else if (s <= 0.70) {
-        bg = mix(c1, c2, (s - 0.35) / 0.35);
+    float bg_lvl = clamp(s, 0.0, 1.0) * 3.0;
+    float lvl = (1.0 - a) * bg_lvl;
+    vec3 out_c;
+    if (lvl < 1.0) {
+        out_c = mix(c0, c1, lvl);
+    } else if (lvl < 2.0) {
+        out_c = mix(c1, c2, lvl - 1.0);
     } else {
-        bg = mix(c2, c3, clamp((s - 0.70) / 0.30, 0.0, 1.0));
+        out_c = mix(c2, c3, lvl - 2.0);
     }
-    gl_FragColor = vec4(mix(bg, fg, a), 1.0);
+    gl_FragColor = vec4(clamp(out_c, 0.0, 1.0), 1.0);
 }
 """
 
@@ -390,6 +392,32 @@ class _GlWorker:
             self._Texture = Texture
             self._textures: dict[tuple[Any, ...], Any] = {}
             self._fbos: dict[tuple[Any, ...], tuple[Any, Any, list[Any]]] = {}
+            self._gl_read_pixels = None
+            self._gl_pixel_storei = None
+            try:
+                import ctypes
+                import ctypes.util
+
+                gl_lib_name = ctypes.util.find_library("GL") or "libGL.so.1"
+                libgl = ctypes.CDLL(gl_lib_name)
+                read_pixels = libgl.glReadPixels
+                read_pixels.argtypes = [
+                    ctypes.c_int,
+                    ctypes.c_int,
+                    ctypes.c_int,
+                    ctypes.c_int,
+                    ctypes.c_uint,
+                    ctypes.c_uint,
+                    ctypes.c_void_p,
+                ]
+                read_pixels.restype = None
+                pixel_storei = libgl.glPixelStorei
+                pixel_storei.argtypes = [ctypes.c_uint, ctypes.c_int]
+                pixel_storei.restype = None
+                self._gl_read_pixels = read_pixels
+                self._gl_pixel_storei = pixel_storei
+            except Exception:
+                pass
         except BaseException as exc:
             self._init_error = exc
             self._ready.set()
@@ -500,6 +528,25 @@ class KivyOffscreenCompositor:
         tex.blit_buffer(np.ascontiguousarray(arr, dtype=np.float32).tobytes(), colorfmt="luminance", bufferfmt="float")
         return tex
 
+    def _read_fbo_bytes(self, fbo: Any, w: int, h: int, channels: int) -> np.ndarray:
+        read_pixels = self._gl._gl_read_pixels
+        pixel_storei = self._gl._gl_pixel_storei
+        if read_pixels is not None and pixel_storei is not None:
+            import ctypes
+
+            out = np.empty((h, w, channels), dtype=np.uint8)
+            gl_fmt = 0x1908 if channels == 4 else 0x1907  # GL_RGBA / GL_RGB
+            fbo.bind()
+            try:
+                pixel_storei(0x0D05, 1)  # GL_PACK_ALIGNMENT = 1
+                read_pixels(0, 0, w, h, gl_fmt, 0x1401, out.ctypes.data_as(ctypes.c_void_p))  # GL_UNSIGNED_BYTE
+            finally:
+                fbo.release()
+            return out
+
+        raw = np.frombuffer(fbo.texture.pixels, dtype=np.uint8).reshape(h, w, 4)
+        return raw.copy() if channels == 4 else raw[:, :, :3].copy()
+
     def _readback_native_gl(self, tex: Any, fmt: str, w: int, h: int) -> np.ndarray:
         if is_yuv422(fmt):
             pack_fbo, rect, _ = self._gl.get_fbo("pack_yuv", w // 2, h, _SHADER_PACK_YUV422)
@@ -507,17 +554,17 @@ class KivyOffscreenCompositor:
             pack_fbo["u_width"] = float(w)
             pack_fbo["u_is_uyvy"] = 1.0 if fmt == "UYVY" else 0.0
             pack_fbo.draw()
-            return np.frombuffer(pack_fbo.texture.pixels, dtype=np.uint8).reshape(h, w // 2, 4).copy()
+            return self._read_fbo_bytes(pack_fbo, w // 2, h, 4)
 
         copy_fbo, rect, _ = self._gl.get_fbo("out_rgb", w, h, _SHADER_PASSTHROUGH)
         rect.texture = tex
         copy_fbo.draw()
-        return np.frombuffer(copy_fbo.texture.pixels, dtype=np.uint8).reshape(h, w, 4)[:, :, :3].copy()
+        return self._read_fbo_bytes(copy_fbo, w, h, 3)
 
     def _readback_fbo_gl(self, fbo: Any, fmt: str, w: int, h: int) -> np.ndarray:
         if is_yuv422(fmt):
             return self._readback_native_gl(fbo.texture, fmt, w, h)
-        return np.frombuffer(fbo.texture.pixels, dtype=np.uint8).reshape(h, w, 4)[:, :, :3].copy()
+        return self._read_fbo_bytes(fbo, w, h, 3)
 
     def _gaussian_blur_gl(self, tag: str, src_tex: Any, w: int, h: int, passes: int, *, float16: bool = False) -> Any:
         cur_tex = src_tex
@@ -569,15 +616,16 @@ class KivyOffscreenCompositor:
                 return self._readback_fbo_gl(fbo, fmt, w, h)
 
             fg_tex, _, _ = self._upload_native_gl(frame, fmt)
+            hw1, hh1 = max(4, w // 2), max(4, h // 2)
+            alpha_soft_tex = self._gaussian_blur_gl("bg_alpha_soft", alpha_tex, hw1, hh1, passes=2, float16=True)
 
             if mode == "blur":
-                hw1, hh1 = max(4, w // 2), max(4, h // 2)
                 hw2, hh2 = max(4, hw1 // 2), max(4, hh1 // 2)
                 l3_div = 8 if blur_strength > 1.25 else 4
                 hw3, hh3 = max(4, hw2 // l3_div), max(4, hh2 // l3_div)
 
                 p_fbo, p_rect, p_binds = self._gl.get_fbo("bg_premul", hw1, hh1, _SHADER_PREMUL_INV_ALPHA, extra_bindings=1, float16=True)
-                p_binds[0].texture = alpha_tex
+                p_binds[0].texture = alpha_soft_tex
                 p_rect.texture = fg_tex
                 p_fbo["u_alpha"] = 1
                 p_fbo.draw()
@@ -599,7 +647,7 @@ class KivyOffscreenCompositor:
                 c_binds[0].texture = l1_tex
                 c_binds[1].texture = l2_tex
                 c_binds[2].texture = l3_tex
-                c_binds[3].texture = alpha_tex
+                c_binds[3].texture = alpha_soft_tex
                 c_rect.texture = fg_tex
                 c_fbo["u_l1"] = 1
                 c_fbo["u_l2"] = 2
@@ -615,7 +663,7 @@ class KivyOffscreenCompositor:
                 bg_tex.blit_buffer(np.ascontiguousarray(bg_channels, dtype=np.uint8).tobytes(), colorfmt="rgb", bufferfmt="ubyte")
                 c_fbo, c_rect, c_binds = self._gl.get_fbo("bg_comp_img", w, h, _SHADER_BG_TEX_COMPOSITE, extra_bindings=2)
                 c_binds[0].texture = bg_tex
-                c_binds[1].texture = alpha_tex
+                c_binds[1].texture = alpha_soft_tex
                 c_rect.texture = fg_tex
                 c_fbo["u_bg"] = 1
                 c_fbo["u_alpha"] = 2
@@ -628,7 +676,7 @@ class KivyOffscreenCompositor:
                 bg_tex.blit_buffer(np.ascontiguousarray(bg_channels, dtype=np.uint8).tobytes(), colorfmt="rgb", bufferfmt="ubyte")
                 c_fbo, c_rect, c_binds = self._gl.get_fbo("bg_comp_col_tex", w, h, _SHADER_BG_TEX_COMPOSITE, extra_bindings=2)
                 c_binds[0].texture = bg_tex
-                c_binds[1].texture = alpha_tex
+                c_binds[1].texture = alpha_soft_tex
                 c_rect.texture = fg_tex
                 c_fbo["u_bg"] = 1
                 c_fbo["u_alpha"] = 2
@@ -636,7 +684,7 @@ class KivyOffscreenCompositor:
                 return self._readback_fbo_gl(c_fbo, fmt, w, h)
 
             c_fbo, c_rect, c_binds = self._gl.get_fbo("bg_comp_col", w, h, _SHADER_BG_COLOR_COMPOSITE, extra_bindings=1)
-            c_binds[0].texture = alpha_tex
+            c_binds[0].texture = alpha_soft_tex
             c_rect.texture = fg_tex
             c_fbo["u_alpha"] = 1
             c_fbo["u_bg_color"] = tuple(v / 255.0 for v in self._swizzle_color(bg_color, fmt))

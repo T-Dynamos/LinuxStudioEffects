@@ -1026,7 +1026,7 @@ class StudioEffectsApp(App[None]):
 def main(argv: list[str] | None = None) -> int:
     catalog = available_effect_backends()
     parser = argparse.ArgumentParser(prog="lse-ui", description="Textual interactive UI for LinuxStudioEffects")
-    parser.add_argument("--effect", choices=sorted(catalog), default="portrait_blur")
+    parser.add_argument("--effect", choices=sorted(catalog), default="background_segmentation_auto_framing")
     parser.add_argument("--device", choices=("auto", "cpu", "npu"), default="auto")
     parser.add_argument("--quality", choices=("fast", "balanced", "high"), default="balanced")
     parser.add_argument("--variant", choices=("small", "base", "large"))

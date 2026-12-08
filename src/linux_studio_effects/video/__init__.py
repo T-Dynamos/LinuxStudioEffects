@@ -54,6 +54,7 @@ from .virtual_cam import (
 _LAZY_EFFECT_EXPORTS = {
     "BUILTIN_EFFECTS",
     "AestheticLightEffect",
+    "AestheticLutEffect",
     "AutomaticFramingEffect",
     "BackgroundSegmentationEffect",
     "FastBlurEffect",
@@ -62,8 +63,6 @@ _LAZY_EFFECT_EXPORTS = {
     "PassthroughEffect",
     "PortraitBlurEffect",
     "PortraitLightEffect",
-    "SpotlightEffect",
-    "ZoomCropEffect",
 }
 
 
@@ -85,6 +84,7 @@ __all__ = [
     "ActiveStreamFormat",
     "BUILTIN_EFFECTS",
     "AestheticLightEffect",
+    "AestheticLutEffect",
     "AutomaticFramingEffect",
     "BackgroundSegmentationEffect",
     "create_effect",
@@ -112,7 +112,6 @@ __all__ = [
     "PipelineStats",
     "PixelFormatSummary",
     "RecommendedMode",
-    "SpotlightEffect",
     "V4L2Camera",
     "VideoControlInfo",
     "VideoDeviceInfo",
@@ -120,7 +119,6 @@ __all__ = [
     "VideoPipeline",
     "VirtualCameraConfig",
     "VirtualCameraOutput",
-    "ZoomCropEffect",
     "as_frame_effect",
     "available_effect_backends",
     "benchmark_camera",

@@ -22,7 +22,6 @@ from linux_studio_effects.video import (
     pick_default_loopback,
 )
 from linux_studio_effects.video.effects.mirror.cpu import MirrorEffect
-from linux_studio_effects.video.effects.spotlight.cpu import SpotlightEffect
 
 
 class WarmTintEffect(FrameEffect):
@@ -70,8 +69,7 @@ def _build_effect(preset: str, device: str) -> FrameEffect:
     if preset == "studio_demo":
         graph = FrameGraph(name="StudioDemoGraph")
         graph.add("mirror", MirrorEffect(device=device))
-        graph.add("spotlight", SpotlightEffect(edge_dim=0.45, device=device), source="mirror")
-        graph.add("warm_tint", WarmTintEffect(warmth=0.10, device=device), source="spotlight")
+        graph.add("warm_tint", WarmTintEffect(warmth=0.10, device=device), source="mirror")
         graph.add("border", simple_border_overlay, source="warm_tint")
         graph.set_output("border")
         return graph

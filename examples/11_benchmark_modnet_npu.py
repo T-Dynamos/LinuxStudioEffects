@@ -21,7 +21,6 @@ from linux_studio_effects.video.models.modnet import (  # noqa: E402
     host_ops as modnet_host_ops,
     load_from_hf,
 )
-from linux_studio_effects.video.models.video_depth_anything import npu_ops  # noqa: E402
 
 
 def _make_input_rgb(image_path: str | None, width: int = 1280, height: int = 720) -> np.ndarray:
@@ -51,9 +50,15 @@ def _profile_model_layers(
     *,
     test_npu_candidates: bool = True,
 ) -> None:
-    """Instrument every conv/dwconv/resize in MODNet and show CPU vs NPU timing per layer."""
+    """Instrument every conv/dwconv in CPU MODNet alongside unified NPU1 per-step timing."""
     records: list[dict[str, Any]] = []
-    npu_mm = model_npu._npu_mm if model_npu is not None else None
+    npu_engine = model_npu._npu_engine if (test_npu_candidates and model_npu is not None) else None
+    npu_step_ms: dict[str, float] = {}
+    if npu_engine is not None:
+        _, _, th, tw = model_cpu.preprocess(rgb).shape
+        for row in npu_engine.benchmark_steps(th, tw, iters=3):
+            base = str(row["name"]).split(".")[0]
+            npu_step_ms[base] = npu_step_ms.get(base, 0.0) + float(row["ms"])
 
     orig_conv = model_cpu._conv
     orig_inv = model_cpu._inv_res
@@ -69,85 +74,8 @@ def _profile_model_layers(
         out = orig_conv(x, cw)
         cpu_ms = (time.perf_counter() - t0) * 1000.0
 
-        npu_ms: float | None = None
-        npu_note = ""
-        if test_npu_candidates and npu_mm is not None and flops >= 20_000_000:
-            if cw.kh == 1 and cw.kw == 1 and cw.stride == 1 and cw.padding == 0 and oh * ow >= 32:
-                wt = np.ascontiguousarray(cw.weight_2d.T, dtype=np.float32)
-                _ = npu_mm.matmul(
-                    x.reshape(cin, h * w),
-                    wt,
-                    bias=cw.bias,
-                    cache_b=True,
-                    transpose_a=True,
-                    out_nchw_hw=(oh, ow),
-                )
-                tn0 = time.perf_counter()
-                y = npu_mm.matmul(
-                    x.reshape(cin, h * w),
-                    wt,
-                    bias=cw.bias,
-                    cache_b=True,
-                    transpose_a=True,
-                    out_nchw_hw=(oh, ow),
-                )
-                if cw.has_inorm:
-                    _ = modnet_host_ops.ibnorm_tail_relu(
-                        y,
-                        eps=model_cpu.config.norm_eps,
-                        apply_relu=(cw.relu_mode == "relu"),
-                    )
-                npu_ms = (time.perf_counter() - tn0) * 1000.0
-                npu_note = "mm1x1"
-            elif cw.kh == 3 and cw.kw == 3 and cw.stride == 1 and cw.padding == 1 and cout >= 16 and oh * ow >= 32:
-                w_ck = np.ascontiguousarray(cw.weight_2d.T, dtype=np.float32)
-                w_kykxc = np.ascontiguousarray(
-                    cw.weight_2d.reshape(cout, cin, 3, 3).transpose(2, 3, 1, 0).reshape(9 * cin, cout),
-                    dtype=np.float32,
-                )
-                use_relu = (cw.relu_mode == "relu") and (not cw.has_inorm)
-                _ = npu_mm.conv2d_3x3_s1_p1_nchw(x, w_kykxc, w_ck, bias=cw.bias, apply_relu=use_relu)
-                tn0 = time.perf_counter()
-                y = npu_mm.conv2d_3x3_s1_p1_nchw(x, w_kykxc, w_ck, bias=cw.bias, apply_relu=use_relu)
-                if cw.has_inorm:
-                    _ = modnet_host_ops.ibnorm_tail_relu(
-                        y,
-                        eps=model_cpu.config.norm_eps,
-                        apply_relu=(cw.relu_mode == "relu"),
-                    )
-                elif cw.relu_mode == "relu6":
-                    np.clip(y, np.float32(0.0), np.float32(6.0), out=y)
-                npu_ms = (time.perf_counter() - tn0) * 1000.0
-                npu_note = "conv3x3"
-            elif cout >= 16 and oh * ow >= 32:
-                wt = np.ascontiguousarray(cw.weight_2d.T, dtype=np.float32)
-                cols = modnet_host_ops.im2col_kxk_p(x, kh=cw.kh, kw=cw.kw, stride=cw.stride, padding=cw.padding)
-                _ = npu_mm.matmul(
-                    cols,
-                    wt,
-                    bias=cw.bias,
-                    cache_b=True,
-                    transpose_a=True,
-                    out_nchw_hw=(oh, ow),
-                )
-                tn0 = time.perf_counter()
-                cols = modnet_host_ops.im2col_kxk_p(x, kh=cw.kh, kw=cw.kw, stride=cw.stride, padding=cw.padding)
-                y = npu_mm.matmul(
-                    cols,
-                    wt,
-                    bias=cw.bias,
-                    cache_b=True,
-                    transpose_a=True,
-                    out_nchw_hw=(oh, ow),
-                )
-                if cw.has_inorm:
-                    _ = modnet_host_ops.ibnorm_tail_relu(
-                        y,
-                        eps=model_cpu.config.norm_eps,
-                        apply_relu=(cw.relu_mode == "relu"),
-                    )
-                npu_ms = (time.perf_counter() - tn0) * 1000.0
-                npu_note = f"im2+{cw.kh}x{cw.kw}"
+        npu_ms: float | None = npu_step_ms.get(layer_tag[0].replace("blk", "b").replace("[", "").replace("]", ""))
+        npu_note = "npu1" if npu_ms is not None else ""
 
         records.append(
             {
@@ -363,136 +291,41 @@ def _bench_render_1080p(max_size: int, *, has_npu: bool, run_async: bool = False
 
 
 def _print_npu_dispatch_breakdown(cpu_model: ModnetModel, npu_model: ModnetModel, rgb: np.ndarray) -> None:
-    """Measure exact per-layer CPU vs NPU execution on only the layers routed to NPU."""
-    orig_npu_conv = npu_model._conv
-    rows: list[tuple[str, str, int, float, float, float]] = []
+    """Profile all 147 unified NPU1 runlist steps grouped by op type."""
+    from collections import defaultdict
 
-    def traced_npu_conv(x: np.ndarray, cw: Any) -> np.ndarray:
-        assert npu_model._npu_mm is not None
-        d0 = npu_model._npu_mm.stats.dispatches
-        n0 = npu_model._npu_mm.stats.npu_wall_s
-        c0 = npu_model._npu_mm.stats.host_copy_s
-        t0 = time.perf_counter()
-        out = orig_npu_conv(x, cw)
-        tot_npu_ms = (time.perf_counter() - t0) * 1000.0
-        dd = npu_model._npu_mm.stats.dispatches - d0
-        if dd > 0:
-            tc0 = time.perf_counter()
-            _ = cpu_model._conv(x, cw)
-            tot_cpu_ms = (time.perf_counter() - tc0) * 1000.0
-            rows.append(
-                (
-                    f"{cw.kh}x{cw.kw}s{cw.stride} ({x.shape[1]},{x.shape[2]},{x.shape[3]})->{cw.weight_2d.shape[0]}",
-                    "inorm" if cw.has_inorm else (cw.relu_mode or "none"),
-                    dd,
-                    tot_cpu_ms,
-                    tot_npu_ms,
-                    (npu_model._npu_mm.stats.host_copy_s - c0) * 1000.0,
-                )
-            )
-        return out
+    assert npu_model._npu_engine is not None
+    _, _, th, tw = cpu_model.preprocess(rgb).shape
+    rows = npu_model._npu_engine.benchmark_steps(th, tw, iters=3)
+    by_op: dict[str, list[float]] = defaultdict(list)
+    for row in rows:
+        by_op[str(row["op"])].append(float(row["ms"]))
+    tot_ms = sum(float(r["ms"]) for r in rows)
+    print(f"\n=== Unified NPU1 Op Breakdown ({th}x{tw}, {len(rows)} steps, sum={tot_ms:.2f}ms) ===")
+    print(f"{'Op':16s} {'Steps':>6s} {'Time ms':>9s} {'Share':>7s}")
+    for op, vals in sorted(by_op.items(), key=lambda kv: -sum(kv[1])):
+        s_ms = sum(vals)
+        print(f"{op:16s} {len(vals):6d} {s_ms:9.2f} {100.0 * s_ms / max(tot_ms, 1e-6):6.1f}%")
+    print(f"\nTop 10 slowest NPU steps ({th}x{tw}):")
+    for row in sorted(rows, key=lambda r: -float(r["ms"]))[:10]:
+        print(f"  {row['name']:24s} ({row['op']:13s}): {float(row['ms']):6.2f}ms")
 
-    npu_model._conv = traced_npu_conv  # type: ignore[method-assign]
-    try:
-        _ = npu_model.infer(rgb)
-    finally:
-        npu_model._conv = orig_npu_conv  # type: ignore[method-assign]
 
-    print(f"\n=== Active NPU Offloaded Layers Breakdown ({npu_model.config.max_size}px) ===")
-    print(f"{'Shape':34s} {'Act':7s} {'Disp':>4s} {'CPU ms':>8s} {'NPU tot':>8s} {'Copy ms':>8s} {'Win':>8s}")
-    for shp, act, dd, c_ms, n_ms, cp_ms in rows:
-        print(f"{shp:34s} {act:7s} {dd:4d} {c_ms:8.2f} {n_ms:8.2f} {cp_ms:8.2f} {c_ms - n_ms:+7.2f}ms")
+def _bench_micro(npu_engine: Any, th: int, tw: int) -> None:
+    """Measure standalone NPU runlist throughput & host copy overhead."""
+    assert npu_engine is not None
+    x = np.zeros((1, 3, th, tw), dtype=np.float32)
+    _ = npu_engine.infer(x)
+    npu_l, tot_l = [], []
+    for _ in range(5):
+        _ = npu_engine.infer(x)
+        st = npu_engine.last_stats
+        npu_l.append(float(st["npu_ms"]))
+        tot_l.append(float(st["total_ms"]))
     print(
-        f"Offloaded sum: CPU={sum(r[3] for r in rows):.2f}ms vs NPU={sum(r[4] for r in rows):.2f}ms "
-        f"(delta={sum(r[3] - r[4] for r in rows):+.2f}ms)"
+        f"\n=== MODNet NPU Microbenchmark ({th}x{tw}, {int(npu_engine.last_stats.get('dispatches', 0))} steps in 1 runlist) ===\n"
+        f"runlist_npu_med={np.median(npu_l):.2f}ms | engine_total_med={np.median(tot_l):.2f}ms ({1000.0 / np.median(tot_l):.1f} updates/s)"
     )
-
-
-def _bench_micro(npu_mm: npu_ops.NpuMatMulExecutor, *, runs: int = 8) -> None:
-    """Microbenchmark XCLBIN context switching, M=128 vs M=512 padding, and MODNet kernel shapes."""
-    rng = np.random.default_rng(7)
-    print("\n=== MODNet NPU Microbenchmarks ===")
-
-    # 1. Resident narrow_n vs alternating whole_array <-> narrow_n XCLBIN context switch overhead
-    a_n = rng.standard_normal((512, 64), dtype=np.float32)
-    b_n = rng.standard_normal((64, 32), dtype=np.float32)
-    a_w = rng.standard_normal((128, 64), dtype=np.float32)
-    b_w = rng.standard_normal((64, 128), dtype=np.float32)
-    _ = npu_mm.matmul(a_n, b_n)
-    _ = npu_mm.matmul(a_w, b_w)
-
-    ts_res = []
-    for _ in range(runs):
-        t0 = time.perf_counter()
-        _ = npu_mm.matmul(a_n, b_n)
-        _ = npu_mm.matmul(a_n, b_n)
-        ts_res.append((time.perf_counter() - t0) * 500.0)
-
-    ts_sw = []
-    for _ in range(runs):
-        t0 = time.perf_counter()
-        _ = npu_mm.matmul(a_w, b_w)
-        _ = npu_mm.matmul(a_n, b_n)
-        ts_sw.append((time.perf_counter() - t0) * 500.0)
-
-    print(
-        f"XCLBIN context switch: resident_narrow={np.median(ts_res):.2f}ms/disp | "
-        f"alternating_switch={np.median(ts_sw):.2f}ms/disp (switch~={max(0.0, np.median(ts_sw) - np.median(ts_res)):+.2f}ms)"
-    )
-
-    # 2. M=128 conv_lr16x GEMM: CPU vs whole_array (M_align=128, N_align=128) vs narrow_n (M_align=512, N_align=96)
-    for m_dim, k_dim, n_dim, label in (
-        (128, 32000, 96, "conv_lr16x_256px"),
-        (336, 32000, 96, "conv_lr16x_384px"),
-        (128, 576, 96, "small_M128_K576"),
-    ):
-        am = rng.standard_normal((m_dim, k_dim), dtype=np.float32)
-        bm_96 = rng.standard_normal((k_dim, n_dim), dtype=np.float32)
-        bm_128 = np.zeros((k_dim, 128), dtype=np.float32)
-        bm_128[:, :n_dim] = bm_96
-        _ = am @ bm_96
-        _ = npu_mm.matmul(am, bm_96)
-        _ = npu_mm.matmul(am, bm_128)
-
-        t_cpu, t_nar, t_wh = [], [], []
-        for _ in range(max(4, runs // 2)):
-            tc = time.perf_counter(); _ = am @ bm_96; t_cpu.append((time.perf_counter() - tc) * 1000.0)
-            npu_mm.reset_stats()
-            tn = time.perf_counter(); _ = npu_mm.matmul(am, bm_96); t_nar.append((time.perf_counter() - tn) * 1000.0)
-            tw = time.perf_counter(); _ = npu_mm.matmul(am, bm_128); t_wh.append((time.perf_counter() - tw) * 1000.0)
-        print(
-            f"GEMM {label:18s} ({m_dim}x{k_dim}x{n_dim}): "
-            f"CPU={np.median(t_cpu):6.2f}ms | narrow(M512)={np.median(t_nar):6.2f}ms | whole(M128)={np.median(t_wh):6.2f}ms"
-        )
-
-    # 3. Conv shape matmul+copy breakdown across MODNet hotspots
-    conv_shapes = (
-        ("conv_f0_256", 32768, 315, 16),
-        ("conv_hr2x0_256", 8192, 576, 64),
-        ("conv_lr4x_256", 2048, 800, 32),
-        ("conv_lr8x_256", 512, 2400, 32),
-        ("conv_enc2x_256", 2048, 315, 32),
-        ("blk1_pw_256", 8192, 16, 96),
-        ("conv_last_256", 32, 320, 1280),
-    )
-    print(f"\n{'Micro Shape':18s} {'M':>6s} {'K':>6s} {'N':>5s} {'CPU ms':>8s} {'NPU tot':>8s} {'npu_ms':>8s} {'copy_ms':>8s} {'Speedup':>8s}")
-    for name, m_d, k_d, n_d in conv_shapes:
-        am = rng.standard_normal((m_d, k_d), dtype=np.float32)
-        bm = rng.standard_normal((k_d, n_d), dtype=np.float32)
-        _ = am @ bm
-        _ = npu_mm.matmul(am, bm)
-        npu_mm.reset_stats()
-        tc_l, tn_l = [], []
-        for _ in range(runs):
-            tc = time.perf_counter(); _ = am @ bm; tc_l.append((time.perf_counter() - tc) * 1000.0)
-            tn = time.perf_counter(); _ = npu_mm.matmul(am, bm); tn_l.append((time.perf_counter() - tn) * 1000.0)
-        st = npu_mm.stats
-        c_m = float(np.median(tc_l))
-        n_m = float(np.median(tn_l))
-        print(
-            f"{name:18s} {m_d:6d} {k_d:6d} {n_d:5d} {c_m:8.2f} {n_m:8.2f} "
-            f"{st.npu_wall_s * 1000.0 / runs:8.2f} {st.host_copy_s * 1000.0 / runs:8.2f} {c_m / max(n_m, 1e-6):7.2f}x"
-        )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -525,9 +358,6 @@ def main(argv: list[str] | None = None) -> int:
     print(f"Threads after cpu_model init: {len(_thread_names())}")
     npu_model = ModnetModel(cfg, weights, backend="npu") if npu.available else None
     print(f"Threads after npu_model init: {len(_thread_names())}")
-    if npu_model is not None and args.bf16_out:
-        npu_model._npu_mm.close()
-        npu_model._npu_mm = npu_ops.NpuMatMulExecutor(use_bf16_out=True)
 
     try:
         # Warmup both backends cleanly, then interleave runs to prevent thermal drift bias
@@ -536,7 +366,6 @@ def main(argv: list[str] | None = None) -> int:
         if npu_model is not None:
             _ = npu_model.infer(rgb)
             print(f"Threads after npu_model infer: {len(_thread_names())}")
-            npu_model._npu_mm.reset_stats()
 
         cpu_times = []
         npu_times = []
@@ -552,18 +381,18 @@ def main(argv: list[str] | None = None) -> int:
             f"CPU  (max={args.max_size}): med={np.median(cpu_tot):.2f}ms (bb={np.median(cpu_bb):.2f}ms, dec={np.median(cpu_dec):.2f}ms, p95={np.percentile(cpu_tot, 95):.2f}ms)"
         )
 
-        if npu_model is not None:
-            stats = npu_model._npu_mm.stats
-            n_runs = args.runs
+        if npu_model is not None and npu_model._npu_engine is not None:
+            stats = npu_model._npu_engine.last_stats
             t_last = npu_times[-1]
             npu_tot = [r.total_ms for r in npu_times]
             npu_bb = [r.backbone_ms for r in npu_times]
             npu_dec = [r.decoder_ms for r in npu_times]
             r_corr = _pearson(ref_res.alpha, t_last.alpha)
             mae = float(np.mean(np.abs(ref_res.alpha - t_last.alpha)))
+            copy_ms = float(stats.get("upload_ms", 0.0)) + float(stats.get("download_ms", 0.0))
             print(
                 f"NPU  (max={args.max_size}): med={np.median(npu_tot):.2f}ms (bb={np.median(npu_bb):.2f}ms, dec={np.median(npu_dec):.2f}ms, p95={np.percentile(npu_tot, 95):.2f}ms) | "
-                f"dispatches/infer={stats.dispatches / n_runs:.1f} npu_ms={stats.npu_wall_s * 1000.0 / n_runs:.2f} copy_ms={stats.host_copy_s * 1000.0 / n_runs:.2f} | "
+                f"dispatches/infer={int(stats.get('dispatches', 0))} npu_ms={float(stats.get('npu_ms', 0.0)):.2f} copy_ms={copy_ms:.2f} | "
                 f"pearson_r={r_corr:.6f} mae={mae:.5f}"
             )
 
@@ -573,8 +402,9 @@ def main(argv: list[str] | None = None) -> int:
             _print_npu_dispatch_breakdown(cpu_model, npu_model, rgb)
         if args.render_1080p or args.async_1080p:
             _bench_render_1080p(args.max_size, has_npu=npu.available, run_async=args.async_1080p)
-        if npu_model is not None and args.bench_micro:
-            _bench_micro(npu_model._npu_mm, runs=max(4, args.runs))
+        if npu_model is not None and npu_model._npu_engine is not None and args.bench_micro:
+            _, _, th, tw = cpu_model.preprocess(rgb).shape
+            _bench_micro(npu_model._npu_engine, th, tw)
     finally:
         cpu_model.close()
         if npu_model is not None:

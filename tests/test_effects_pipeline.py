@@ -26,10 +26,8 @@ from linux_studio_effects.video import (
     MirrorEffect,
     PassthroughEffect,
     PipelineConfig,
-    SpotlightEffect,
     V4L2Camera,
     VideoPipeline,
-    ZoomCropEffect,
     check_camera_deps,
     create_effect,
     pick_default_loopback,
@@ -199,13 +197,10 @@ class EffectsUnitTests(unittest.TestCase):
         self.assertIs(PassthroughEffect().process(frame), frame)
         mirrored = MirrorEffect().process(frame)
         np.testing.assert_array_equal(mirrored[:, 0], frame[:, -1])
-        self.assertEqual(ZoomCropEffect(1.5).process(frame).shape, frame.shape)
-        self.assertEqual(SpotlightEffect(0.5).process(frame).shape, frame.shape)
         self.assertEqual(FastBlurEffect(scale=4, passes=2).process(frame).shape, frame.shape)
 
     def test_builtin_cpu_effects_preserve_native_yuyv(self) -> None:
         from linux_studio_effects.video.effects.portrait_blur.cpu import PortraitBlurEffect
-        from linux_studio_effects.video.pixels import split_yuv422
 
         width, height = 32, 24
         rng = np.random.default_rng(19)
@@ -214,8 +209,6 @@ class EffectsUnitTests(unittest.TestCase):
         effects = (
             MirrorEffect(),
             FastBlurEffect(scale=4),
-            SpotlightEffect(),
-            ZoomCropEffect(),
             PortraitBlurEffect(variant="small", input_size=140, use_real_weights=False),
         )
         for effect in effects:
@@ -225,34 +218,22 @@ class EffectsUnitTests(unittest.TestCase):
             self.assertEqual(out.dtype, frame.dtype, msg=effect.name)
             effect.teardown()
 
-        spotlight = SpotlightEffect().process(frame, ctx)
-        _, input_u, input_v = split_yuv422(frame, "YUYV")
-        _, output_u, output_v = split_yuv422(spotlight, "YUYV")
-        np.testing.assert_array_equal(output_u, input_u)
-        np.testing.assert_array_equal(output_v, input_v)
-
     def test_effects_organized_by_effect_and_backend_file(self) -> None:
         from linux_studio_effects.video.effects.fast_blur.cpu import FastBlurEffect as CpuBlur
         from linux_studio_effects.video.effects.mirror.cpu import MirrorEffect as CpuMirror
         from linux_studio_effects.video.effects.passthrough.cpu import PassthroughEffect as CpuPass
         from linux_studio_effects.video.effects.portrait_blur.cpu import PortraitBlurEffect as CpuPortraitBlur
-        from linux_studio_effects.video.effects.spotlight.cpu import SpotlightEffect as CpuSpot
-        from linux_studio_effects.video.effects.zoom_crop.cpu import ZoomCropEffect as CpuZoom
         from linux_studio_effects.video.effects.greyscale.npu import GreyscaleEffect as NpuGrey
         from linux_studio_effects.video.effects.portrait_blur.npu import PortraitBlurEffect as NpuPortraitBlur
 
         self.assertIs(CpuBlur, FastBlurEffect)
         self.assertIs(CpuMirror, MirrorEffect)
         self.assertIs(CpuPass, PassthroughEffect)
-        self.assertIs(CpuSpot, SpotlightEffect)
-        self.assertIs(CpuZoom, ZoomCropEffect)
         self.assertEqual(CpuPortraitBlur.effect_name, "portrait_blur")
         self.assertEqual(NpuGrey.effect_name, "greyscale")
         self.assertEqual(CpuBlur().name, "fast_blur")
         self.assertEqual(CpuMirror().name, "mirror")
         self.assertEqual(CpuPass().name, "passthrough")
-        self.assertEqual(CpuSpot().name, "spotlight")
-        self.assertEqual(CpuZoom().name, "zoom_crop")
         self.assertEqual(CpuPortraitBlur.__name__, NpuPortraitBlur.__name__)
         self.assertEqual(CpuPortraitBlur.effect_name, NpuPortraitBlur.effect_name)
         from linux_studio_effects.video import available_effect_backends
@@ -281,7 +262,7 @@ class EffectsPipelineLiveTests(unittest.TestCase):
             self.skipTest("Camera has no native YUYV mode matching the loopback format")
 
         tracker = _LifecycleTrackerEffect()
-        chain = EffectChain([tracker, SpotlightEffect(edge_dim=0.4)])
+        chain = EffectChain([tracker, FastBlurEffect(scale=4)])
         cfg = PipelineConfig(
             input_device=deps.default_device.path,
             input_width=mode.width,

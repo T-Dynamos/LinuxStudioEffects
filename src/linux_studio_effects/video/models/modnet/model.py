@@ -1,4 +1,4 @@
-"""From-scratch MODNet inference engine (CPU AVX-512 + optional NPU1 bf16 conv offload)."""
+"""From-scratch MODNet inference engine (CPU AVX-512, Vulkan NCNN GPU, and 100% NPU1 full-graph engine)."""
 
 from __future__ import annotations
 
@@ -38,10 +38,8 @@ class ModnetModel:
         if self.backend not in ("cpu", "npu", "gpu"):
             raise ValueError(f"Unsupported backend {backend!r}; expected 'cpu', 'npu', or 'gpu'")
 
-        self._npu_mm: Any = None
+        self._npu_engine: Any = None
         self._ncnn_gpu: Any = None
-        self._wt_cache: dict[int, np.ndarray] = {}
-        self._w3x3_cache: dict[int, tuple[np.ndarray, np.ndarray]] = {}
         if self.backend == "gpu":
             from ...effects.base import DeviceUnavailableError
 
@@ -57,122 +55,18 @@ class ModnetModel:
             except Exception as exc:
                 raise DeviceUnavailableError("MODNet GPU backend requires ncnn with a Vulkan GPU") from exc
         elif self.backend == "npu":
-            from ..video_depth_anything.npu_ops import NpuMatMulExecutor
+            from ...effects.base import DeviceUnavailableError
 
-            self._npu_mm = NpuMatMulExecutor(use_bf16_out=True)
-            self._prewarm_npu_weights()
+            try:
+                from .npu_engine import ModnetNpuEngine
 
-    def _prewarm_npu_weights(self) -> None:
-        if self._npu_mm is None:
-            return
-        w = self.weights
-        convs: list[ConvLayerWeights] = [
-            w.conv0,
-            w.conv_last,
-            w.conv_lr16x,
-            w.conv_lr8x,
-            w.tohr_enc2x,
-            w.conv_enc2x,
-            w.tohr_enc4x,
-            w.conv_enc4x,
-            *w.conv_hr4x,
-            *w.conv_hr2x,
-            w.conv_lr4x,
-            w.conv_f2x,
-            w.conv_f0,
-            w.conv_f1,
-        ]
-        for blk in w.blocks:
-            if blk.pw is not None:
-                convs.append(blk.pw)
-            convs.append(blk.dw)
-            convs.append(blk.pw_linear)
-        for cw in convs:
-            c_out = int(cw.weight_2d.shape[0])
-            if c_out < 16:
-                continue
-            if cw.kh == 1 and cw.kw == 1 and cw.stride == 1 and cw.padding == 0:
-                self._npu_mm.prewarm_weight(self._wt(cw.weight_2d))
-            elif (cw.kh, cw.kw) in ((3, 3), (5, 5)):
-                w_kykxc, w_ck = self._wkxk(cw)
-                self._npu_mm.prewarm_weight(w_kykxc)
-                self._npu_mm.prewarm_weight(w_ck)
-
-    def _wt(self, weight_2d: np.ndarray) -> np.ndarray:
-        wid = id(weight_2d)
-        wt = self._wt_cache.get(wid)
-        if wt is None:
-            wt = np.ascontiguousarray(weight_2d.T, dtype=np.float32)
-            self._wt_cache[wid] = wt
-        return wt
-
-    def _wkxk(self, cw: ConvLayerWeights) -> tuple[np.ndarray, np.ndarray]:
-        wid = id(cw.weight_2d)
-        cached = self._w3x3_cache.get(wid)
-        if cached is None:
-            c_out = int(cw.weight_2d.shape[0])
-            k_area = cw.kh * cw.kw
-            c_in = int(cw.weight_2d.shape[1] // k_area)
-            w_ck = self._wt(cw.weight_2d)
-            w_kykxc = np.ascontiguousarray(
-                cw.weight_2d.reshape(c_out, c_in, cw.kh, cw.kw).transpose(2, 3, 1, 0).reshape(k_area * c_in, c_out),
-                dtype=np.float32,
-            )
-            cached = (w_kykxc, w_ck)
-            self._w3x3_cache[wid] = cached
-        return cached
+                self._npu_engine = ModnetNpuEngine(weights)
+            except DeviceUnavailableError:
+                raise
+            except Exception as exc:
+                raise DeviceUnavailableError("MODNet NPU backend requires AMD RyzenAI NPU1 and XRT") from exc
 
     def _conv(self, x: np.ndarray, cw: ConvLayerWeights) -> np.ndarray:
-        _, c_in, h, w = x.shape
-        c_out = int(cw.weight_2d.shape[0])
-        oh = (h + 2 * cw.padding - cw.kh) // cw.stride + 1
-        ow = (w + 2 * cw.padding - cw.kw) // cw.stride + 1
-        m = oh * ow
-        flops = c_in * cw.kh * cw.kw * c_out * m * 2
-
-        y: np.ndarray | None = None
-        if self._npu_mm is not None and c_out >= 16:
-            use_relu = 0
-            if not cw.has_inorm:
-                if cw.relu_mode == "relu6":
-                    use_relu = 2
-                elif cw.relu_mode == "relu":
-                    use_relu = 1
-            if cw.kh == 1 and cw.kw == 1 and cw.stride == 1 and cw.padding == 0:
-                if c_in >= 16 and m >= 32 and flops >= 500_000:
-                    y = self._npu_mm.conv2d_1x1_nchw(
-                        x,
-                        self._wt(cw.weight_2d),
-                        bias=cw.bias,
-                        apply_relu=use_relu,
-                    )
-            else:
-                npu_conv_fn = None
-                if cw.kh == 3 and cw.kw == 3 and cw.stride == 1 and cw.padding == 1 and m >= 256:
-                    npu_conv_fn = self._npu_mm.conv2d_3x3_s1_p1_nchw
-                elif cw.kh == 5 and cw.kw == 5 and cw.stride == 1 and cw.padding == 2 and m >= 64:
-                    npu_conv_fn = self._npu_mm.conv2d_5x5_s1_p2_nchw
-                elif cw.kh == 3 and cw.kw == 3 and cw.stride == 2 and cw.padding == 1 and m >= 512:
-                    npu_conv_fn = self._npu_mm.conv2d_3x3_s2_p1_nchw
-
-                if npu_conv_fn is not None:
-                    w_kykxc, w_ck = self._wkxk(cw)
-                    y = npu_conv_fn(
-                        x,
-                        w_kykxc,
-                        w_ck,
-                        bias=cw.bias,
-                        apply_relu=use_relu,
-                    )
-
-        if y is not None:
-            if cw.has_inorm:
-                return host_ops.ibnorm_tail_relu(
-                    y,
-                    eps=self.config.norm_eps,
-                    apply_relu=(cw.relu_mode == "relu"),
-                )
-            return y
 
         if cw.has_inorm:
             y = host_ops.conv2d_nchw(
@@ -226,6 +120,17 @@ class ModnetModel:
         """Run MODNet inference and return the soft alpha matte in [0, 1]."""
         t0 = time.perf_counter()
         img = self.preprocess(rgb)
+        if self._npu_engine is not None:
+            alpha = self._npu_engine.infer(img)
+            stats = self._npu_engine.last_stats
+            t_end = time.perf_counter()
+            total_ms = (t_end - t0) * 1000.0
+            return SegmentationResult(
+                alpha=np.ascontiguousarray(alpha, dtype=np.float32),
+                total_ms=total_ms,
+                backbone_ms=float(stats.get("npu_ms", total_ms)),
+                decoder_ms=0.0,
+            )
         if self._ncnn_gpu is not None:
             infer_fn = getattr(self._ncnn_gpu, "infer_nchw", None) or getattr(self._ncnn_gpu, "infer")
             alpha = infer_fn(img)
@@ -303,11 +208,9 @@ class ModnetModel:
         )
 
     def close(self) -> None:
-        if self._npu_mm is not None:
-            self._npu_mm.close()
-            self._npu_mm = None
+        if self._npu_engine is not None:
+            self._npu_engine.close()
+            self._npu_engine = None
         if self._ncnn_gpu is not None:
             self._ncnn_gpu.close()
             self._ncnn_gpu = None
-        self._wt_cache.clear()
-        self._w3x3_cache.clear()

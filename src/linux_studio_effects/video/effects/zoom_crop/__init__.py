@@ -1,1 +1,0 @@
-"""zoom crop effect backends."""

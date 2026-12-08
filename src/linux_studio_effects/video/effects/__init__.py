@@ -26,6 +26,7 @@ from .base import (
 
 _LAZY_EFFECTS = {
     "AestheticLightEffect": ("aesthetic_light.cpu", "AestheticLightEffect"),
+    "AestheticLutEffect": ("aesthetic_lut.cpu", "AestheticLutEffect"),
     "AutomaticFramingEffect": ("automatic_framing.cpu", "AutomaticFramingEffect"),
     "BackgroundSegmentationAutoFramingEffect": (
         "background_segmentation_auto_framing.cpu",
@@ -38,8 +39,6 @@ _LAZY_EFFECTS = {
     "PassthroughEffect": ("passthrough.cpu", "PassthroughEffect"),
     "PortraitBlurEffect": ("portrait_blur.cpu", "PortraitBlurEffect"),
     "PortraitLightEffect": ("portrait_light.cpu", "PortraitLightEffect"),
-    "SpotlightEffect": ("spotlight.cpu", "SpotlightEffect"),
-    "ZoomCropEffect": ("zoom_crop.cpu", "ZoomCropEffect"),
 }
 
 
@@ -51,8 +50,6 @@ def _factory(effect_name: str, device: str = "auto") -> Callable[[], FrameEffect
 BUILTIN_EFFECTS: dict[str, Callable[[], FrameEffect]] = {
     "none": _factory("passthrough"),
     "mirror": _factory("mirror"),
-    "zoom": _factory("zoom_crop"),
-    "spotlight": _factory("spotlight"),
     "blur": _factory("fast_blur"),
     "greyscale": _factory("greyscale"),
     "portrait_blur": _factory("portrait_blur"),
@@ -63,6 +60,8 @@ BUILTIN_EFFECTS: dict[str, Callable[[], FrameEffect]] = {
     "portrait_light_npu": _factory("portrait_light", "npu"),
     "aesthetic_light": _factory("aesthetic_light"),
     "aesthetic_light_cpu": _factory("aesthetic_light", "cpu"),
+    "aesthetic_lut": _factory("aesthetic_lut"),
+    "aesthetic_lut_cpu": _factory("aesthetic_lut", "cpu"),
     "aesthetic_light_npu": _factory("aesthetic_light", "npu"),
     "background_segmentation": _factory("background_segmentation"),
     "background_segmentation_cpu": _factory("background_segmentation", "cpu"),
@@ -95,6 +94,7 @@ def __dir__() -> list[str]:
 __all__ = [
     "BUILTIN_EFFECTS",
     "AestheticLightEffect",
+    "AestheticLutEffect",
     "AutomaticFramingEffect",
     "BackgroundSegmentationAutoFramingEffect",
     "BackgroundSegmentationEffect",
@@ -114,8 +114,6 @@ __all__ = [
     "GreyscaleEffect",
     "MirrorEffect",
     "PassthroughEffect",
-    "SpotlightEffect",
-    "ZoomCropEffect",
     "as_frame_effect",
     "is_device_available",
     "resolve_compute_device",

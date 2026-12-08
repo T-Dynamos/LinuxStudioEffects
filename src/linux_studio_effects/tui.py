@@ -20,10 +20,11 @@ from textual import events, work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, VerticalScroll
-from textual.widgets import Button, Footer, Header, RadioButton, RadioSet, RichLog, Static, Switch
+from textual.widgets import Button, Footer, Header, Input, RadioButton, RadioSet, RichLog, Static, Switch
 
 from .npu import probe_npu
 from .video.effects.aesthetic_light.cpu import LIGHT_SOURCE_PRESETS
+from .video.effects.aesthetic_lut.cpu import BUILTIN_LUT_PRESETS
 from .video import (
     ComputeDevice,
     FrameContext,
@@ -190,6 +191,7 @@ def _ensure_loopback_device(
 _EFFECT_CHOICES = (
     "portrait_blur",
     "aesthetic_light",
+    "aesthetic_lut",
     "portrait_light",
     "background_segmentation",
     "background_segmentation_auto_framing",
@@ -488,6 +490,10 @@ class StudioEffectsApp(App[None]):
         margin-right: 1;
         min-width: 10;
     }
+    #lut_path_input {
+        width: 1fr;
+        margin-right: 1;
+    }
     #mirror_row {
         height: 3;
         align: left middle;
@@ -521,6 +527,7 @@ class StudioEffectsApp(App[None]):
         Binding("4", "select_effect('background_segmentation')", "BGSeg"),
         Binding("5", "select_effect('automatic_framing')", "Framing"),
         Binding("6", "select_effect('background_segmentation_auto_framing')", "BG+Frame"),
+        Binding("7", "select_effect('aesthetic_lut')", "LUT"),
     ]
 
     def __init__(self, args: argparse.Namespace) -> None:
@@ -543,6 +550,8 @@ class StudioEffectsApp(App[None]):
         self._dof_range: float = float(args.dof_range)
         self._bg_mode: str = getattr(args, "bg_mode", "blur")
         self._max_zoom: float = float(getattr(args, "max_zoom", 2.0))
+        self._lut: str = str(getattr(args, "lut", "warm_film"))
+        self._lut_strength: float = float(getattr(args, "lut_strength", 1.0))
 
         self._stop_event = threading.Event()
         self._stream_restart_event = threading.Event()
@@ -610,6 +619,19 @@ class StudioEffectsApp(App[None]):
                         yield Button(f"bg:{m}", id=f"bg_{m}", variant="primary" if m == self._bg_mode else "default")
                     yield Button("Zoom -", id="zoom_dec")
                     yield Button("Zoom +", id="zoom_inc")
+                yield Static("Aesthetic LUT (.cube)", classes="section_title")
+                with Horizontal(classes="btn_row"):
+                    for preset in BUILTIN_LUT_PRESETS:
+                        yield Button(preset, id=f"lut_{preset}", variant="primary" if preset == self._lut else "default")
+                    yield Button("LUT -", id="lut_str_dec")
+                    yield Button("LUT +", id="lut_str_inc")
+                with Horizontal(classes="btn_row"):
+                    yield Input(
+                        value="" if self._lut in BUILTIN_LUT_PRESETS else self._lut,
+                        placeholder="/path/to/custom.cube",
+                        id="lut_path_input",
+                    )
+                    yield Button("Load .cube", id="lut_load_btn")
                 yield Static(Text.from_markup(self._params_summary()), id="params_readout")
         yield RichLog(id="log_panel", markup=True, highlight=False)
         yield Footer()
@@ -621,7 +643,8 @@ class StudioEffectsApp(App[None]):
             f"in={self._in_size[0]}x{self._in_size[1]}, mirror={self._mirror}) | "
             f"light={self._color_preset}@{self._light_source} pos=({self._light_pos[0]:.2f},{self._light_pos[1]:.2f},{self._light_pos[2]:.2f}) "
             f"ball={self._show_light_ball} int={self._intensity:.2f} | "
-            f"blur={self._blur_strength:.2f} dof={self._dof_range:.2f} | bg={self._bg_mode} zoom<={self._max_zoom:.2f}"
+            f"blur={self._blur_strength:.2f} dof={self._dof_range:.2f} | bg={self._bg_mode} zoom<={self._max_zoom:.2f} | "
+            f"lut={pathlib.Path(self._lut).name}@{self._lut_strength:.2f}"
         )
 
     def _build_current_effect(self) -> FrameEffect:
@@ -680,6 +703,8 @@ class StudioEffectsApp(App[None]):
                     max_zoom=self._max_zoom,
                     async_matte=use_async,
                 )
+        elif eff == "aesthetic_lut":
+            opts.update(lut=self._lut, strength=self._lut_strength)
         return create_effect(eff, device=self._device, **opts)
 
     def _log(self, msg: str) -> None:
@@ -995,6 +1020,16 @@ class StudioEffectsApp(App[None]):
             self._max_zoom = round(max(1.0, min(3.0, self._max_zoom + (-0.2 if bid == "zoom_dec" else 0.2))), 2)
             if self._controller and self._effect_name in ("automatic_framing", "background_segmentation_auto_framing"):
                 self._controller.update_params(max_zoom=self._max_zoom)
+        elif bid == "lut_load_btn":
+            self._apply_lut_selection(self.query_one("#lut_path_input", Input).value.strip())
+            return
+        elif bid in ("lut_str_dec", "lut_str_inc"):
+            self._lut_strength = round(max(0.0, min(1.0, self._lut_strength + (-0.1 if bid == "lut_str_dec" else 0.1))), 2)
+            if self._controller and self._effect_name == "aesthetic_lut":
+                self._controller.update_params(strength=self._lut_strength)
+        elif bid.startswith("lut_"):
+            self._apply_lut_selection(bid.removeprefix("lut_"))
+            return
         elif bid.startswith("res_"):
             self._in_size = _parse_size(bid.removeprefix("res_"))
             self.args.in_size = self._in_size
@@ -1005,6 +1040,30 @@ class StudioEffectsApp(App[None]):
             self._restart_stream()
             return
         self.query_one("#params_readout", Static).update(Text.from_markup(self._params_summary()))
+
+    def _apply_lut_selection(self, lut_value: str) -> None:
+        if not lut_value:
+            return
+        try:
+            from .video.effects.aesthetic_lut.cpu import load_cube_lut, resolve_lut_path
+
+            resolved = resolve_lut_path(lut_value)
+            load_cube_lut(str(resolved.resolve()))
+            self._lut = lut_value
+            for preset in BUILTIN_LUT_PRESETS:
+                btns = self.query(f"#lut_{preset}")
+                if btns:
+                    btns.first(Button).variant = "primary" if preset == lut_value else "default"
+            if self._controller and self._effect_name == "aesthetic_lut":
+                self._controller.update_params(lut=self._lut)
+            self._log(f"Aesthetic LUT -> {pathlib.Path(lut_value).name}")
+        except Exception as exc:
+            self._log(f"[red]Invalid LUT {lut_value!r}:[/] {exc}")
+        self.query_one("#params_readout", Static).update(Text.from_markup(self._params_summary()))
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        if event.input.id == "lut_path_input":
+            self._apply_lut_selection(event.value.strip())
 
     def action_toggle_mirror(self) -> None:
         sw = self.query_one("#mirror_switch", Switch)
@@ -1052,6 +1111,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--light-intensity", type=float)
     parser.add_argument("--bg-mode", default="blur")
     parser.add_argument("--max-zoom", type=float, default=2.0)
+    parser.add_argument("--lut", default="warm_film")
+    parser.add_argument("--lut-strength", type=float, default=1.0)
     parser.add_argument("--cpu-composite", action="store_true")
     args = parser.parse_args(argv)
     StudioEffectsApp(args).run()

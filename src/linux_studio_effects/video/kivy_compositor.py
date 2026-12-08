@@ -167,6 +167,7 @@ class KivyOffscreenCompositor:
 
     def __init__(self) -> None:
         self._gl = _GlWorker()
+        self._uploaded_lut_key: tuple[str, int, int] | None = None
 
     def _upload_native_gl(self, frame: np.ndarray, fmt: str) -> tuple[Any, int, int]:
         h = frame.shape[0]
@@ -529,29 +530,40 @@ class KivyOffscreenCompositor:
 
         return self._gl.call(_run)
 
-    def composite_spotlight(
+    def composite_aesthetic_lut(
         self,
         frame: np.ndarray,
         fmt: str,
         *,
-        center_x: float,
-        center_y: float,
-        radius: float,
-        darkness: float,
-        boost: float,
+        lut_atlas_u8: np.ndarray,
+        lut_size: int,
+        strength: float,
+        domain_min: tuple[float, float, float] = (0.0, 0.0, 0.0),
+        domain_max: tuple[float, float, float] = (1.0, 1.0, 1.0),
+        cache_key: str = "",
     ) -> np.ndarray:
         fmt = fmt.upper()
+        atlas_h, atlas_w = lut_atlas_u8.shape[:2]
 
         def _run() -> np.ndarray:
             fg_tex, w, h = self._upload_native_gl(frame, fmt)
-            fbo, rect, _ = self._gl.get_fbo("spotlight", w, h, _load_shader("spotlight"))
+            lut_tex = self._gl.get_texture("aesthetic_lut_atlas", atlas_w, atlas_h, "rgb", "ubyte", linear=True)
+            key = (cache_key, atlas_w, atlas_h)
+            if self._uploaded_lut_key != key or not cache_key:
+                lut_tex.blit_buffer(np.ascontiguousarray(lut_atlas_u8).tobytes(), colorfmt="rgb", bufferfmt="ubyte")
+                self._uploaded_lut_key = key if cache_key else None
+            fbo, rect, binds = self._gl.get_fbo(
+                "aesthetic_lut", w, h, _load_shader("aesthetic_lut"), extra_bindings=1
+            )
+            binds[0].texture = lut_tex
             rect.texture = fg_tex
-            fbo["u_center"] = (float(center_x), float(center_y))
-            fbo["u_radius"] = float(radius)
-            fbo["u_darkness"] = float(darkness)
-            fbo["u_boost"] = float(boost)
+            fbo["u_lut"] = 1
+            fbo["u_lut_size"] = float(lut_size)
+            fbo["u_strength"] = float(strength)
             fbo["u_is_yuv"] = 1.0 if is_yuv422(fmt) else 0.0
-            fbo["u_res"] = (float(w), float(h))
+            fbo["u_is_bgr"] = 1.0 if fmt == "BGR3" else 0.0
+            fbo["u_domain_min"] = (float(domain_min[0]), float(domain_min[1]), float(domain_min[2]))
+            fbo["u_domain_max"] = (float(domain_max[0]), float(domain_max[1]), float(domain_max[2]))
             fbo.draw()
             return self._readback_fbo_gl(fbo, fmt, w, h)
 

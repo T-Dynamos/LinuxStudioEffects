@@ -80,3 +80,58 @@
 - `examples/10_benchmark_effect_backends.py` benchmarks discovered effect and
   backend pairs using real camera frames; keep its measurements on the effect
   processing path distinct from capture timing.
+
+## Kivy compositor and shaders
+
+- Offscreen GL compositing lives in `src/linux_studio_effects/video/kivy_compositor.py`.
+- Keep all GLSL fragment shaders in standalone `.frag` files under
+  `src/linux_studio_effects/video/shaders/`, loaded via `_load_shader(name)`.
+- For FBO readback in `_read_fbo_bytes`, use Kivy's Cython
+  `kivy.graphics.opengl.glReadPixels(0, y, w, h, gl_fmt, GL_UNSIGNED_BYTE)`
+  (6 arguments; `gl_fmt` in `(GL_RGB, GL_RGBA)`). It sets `GL_PACK_ALIGNMENT = 1`
+  and frees its C buffer internally without RSS growth. Do not reintroduce
+  `ctypes`/`libGL` wrappers or `fbo.texture.pixels` readbacks.
+- 3D LUTs (`aesthetic_lut`) are packed as a `uint8` 2D atlas `(N, N * N, 3)`
+  with linear texture filtering and trilinear slice blending in
+  `shaders/aesthetic_lut.frag`.
+
+## NPU C++ kernels and packaging
+
+- Keep AIE2 C++ kernel sources in standalone `kernels/*.cc` files alongside
+  their Python modules (`effects/mirror/kernels/`, `effects/greyscale/kernels/`,
+  `effects/portrait_blur/kernels/`, and `models/modnet/kernels/`), loaded via
+  `@lru_cache` helpers.
+- `tests/test_npu_mirror.py` imports `_RGB_MIRROR_C_SRC` from
+  `effects/mirror/npu.py`; preserve that module-level binding.
+- Ensure non-Python assets (`video/shaders/*.frag`, `video/**/*.cc`,
+  `video/effects/aesthetic_lut/luts/*.cube`) remain declared under
+  `[tool.setuptools.package-data]` in `pyproject.toml`.
+
+## Effects, TUI, and live parameters
+
+- `background_segmentation_auto_framing` is the default startup effect in
+  `src/linux_studio_effects/tui.py`. `spotlight` and `zoom_crop` have been removed.
+- `LiveControllerEffect.update_params(**params)` forwards live TUI control
+  changes to `self._primary.set_params(**params)`. Effects that support live
+  parameter updates in the TUI must implement `set_params(...)`.
+- `aesthetic_lut` provides 5 built-in `17x17x17` `.cube` presets
+  (`warm_film`, `teal_orange`, `vintage_matte`, `noir_contrast`, `pastel_glow`)
+  in `video/effects/aesthetic_lut/luts/` and supports custom `.cube` file paths
+  via `--lut` or the TUI `#lut_path_input` / `#lut_load_btn` controls.
+- In Textual TUI tests (`pilot.click(...)`), controls inside `#controls_panel`
+  (`VerticalScroll`) can be below the default `80x24` viewport; use
+  `size=(120, 48)` and `widget.scroll_visible(animate=False)` + `await pilot.pause()`
+  before clicking.
+
+## MODNet NPU offload status
+
+- **100% NPU1 end-to-end execution**: `ModnetModel` (`video/models/modnet/model.py`)
+  runs the entire MODNet neural network in `bfloat16` on NPU1 via
+  `ModnetNpuEngine` (`video/models/modnet/npu_engine.py`) and
+  `kernels/modnet_unified.cc` inside one unified XCLBIN compiled to a single
+  147-step `pyxrt.runlist` per `(H, W)` with zero CPU op fallback.
+- All 14 op classes execute across the 4x4 AIE2 array: dense convs (all 52 +
+  `conv_f1`), NHWC `im2col` (3x3 s=1/2, 5x5 s=1, 3ch s=1/2), 17 DWConv `3x3`s,
+  16 two-pass `IBNorm`s (`stats` + `apply`), 6 bilinear `2x` upsamples, `2x`/`4x`
+  image downsamples, SE Attention (`GAP + fc1 + fc2 + Sigmoid + mul_c`), 10
+  residual adds, and final `Sigmoid` -> `alpha_bo`.

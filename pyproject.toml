@@ -17,3 +17,6 @@ lse-ui = "linux_studio_effects.tui:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+linux_studio_effects = ["video/shaders/*.frag", "video/**/*.cc"]

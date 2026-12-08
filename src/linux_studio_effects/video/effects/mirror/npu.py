@@ -1,6 +1,7 @@
 """NPU horizontal mirror for native packed video frames."""
 
 from functools import lru_cache
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -8,38 +9,17 @@ import numpy as np
 from ...pixels import NATIVE_PIXEL_FORMATS, is_yuv422
 from ..base import ComputeDevice, FrameContext, FrameEffect
 
-_RGB_MIRROR_C_SRC = r"""
-#include <stdint.h>
-extern "C" void lse_mirror_rgb(const uint8_t *__restrict in, uint8_t *__restrict out, int32_t width) {
-    for (int x = 0; x < width; ++x) {
-        const uint8_t *src = in + (width - 1 - x) * 3;
-        uint8_t *dst = out + x * 3;
-        dst[0] = src[0]; dst[1] = src[1]; dst[2] = src[2];
-    }
-}
-"""
+_KERNELS_DIR = Path(__file__).with_name("kernels")
 
-_YUYV_MIRROR_C_SRC = r"""
-#include <stdint.h>
-extern "C" void lse_mirror_yuyv(const uint8_t *__restrict in, uint8_t *__restrict out, int32_t pairs) {
-    for (int x = 0; x < pairs; ++x) {
-        const uint8_t *src = in + (pairs - 1 - x) * 4;
-        uint8_t *dst = out + x * 4;
-        dst[0] = src[2]; dst[1] = src[1]; dst[2] = src[0]; dst[3] = src[3];
-    }
-}
-"""
 
-_UYVY_MIRROR_C_SRC = r"""
-#include <stdint.h>
-extern "C" void lse_mirror_uyvy(const uint8_t *__restrict in, uint8_t *__restrict out, int32_t pairs) {
-    for (int x = 0; x < pairs; ++x) {
-        const uint8_t *src = in + (pairs - 1 - x) * 4;
-        uint8_t *dst = out + x * 4;
-        dst[0] = src[0]; dst[1] = src[3]; dst[2] = src[2]; dst[3] = src[1];
-    }
-}
-"""
+@lru_cache(maxsize=None)
+def _load_kernel(name: str) -> str:
+    return (_KERNELS_DIR / f"{name}.cc").read_text(encoding="utf-8")
+
+
+_RGB_MIRROR_C_SRC = _load_kernel("mirror_rgb")
+_YUYV_MIRROR_C_SRC = _load_kernel("mirror_yuyv")
+_UYVY_MIRROR_C_SRC = _load_kernel("mirror_uyvy")
 
 
 def select_mirror_workers(height: int) -> int:

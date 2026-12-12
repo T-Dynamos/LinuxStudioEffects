@@ -76,6 +76,7 @@ BUILTIN_EFFECTS: dict[str, Callable[[], FrameEffect]] = {
     "automatic_framing_npu": _factory("automatic_framing", "npu"),
     "eye_contact": _factory("eye_contact"),
     "eye_contact_cpu": _factory("eye_contact", "cpu"),
+    "eye_contact_gpu": _factory("eye_contact", "gpu"),
 }
 
 

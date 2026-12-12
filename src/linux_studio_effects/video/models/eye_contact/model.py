@@ -62,16 +62,21 @@ def _sigmoid(x: float) -> float:
 
 
 class EyeContactModel:
-    """CPU/GPU/NPU eye-landmark and gaze estimator (Stage 1: CPU reference)."""
+    """CPU/GPU/NPU eye-landmark and gaze estimator."""
 
     def __init__(self, config: EyeContactConfig, weights: EyeContactWeights, *, backend: str = "cpu") -> None:
         self.config = config
         self.weights = weights
         self.backend = backend.lower().strip()
-        if self.backend != "cpu":
+        self._ncnn_gpu = None
+        if self.backend == "gpu":
+            from .ncnn_gpu import NcnnEyeContactRunner
+
+            self._ncnn_gpu = NcnnEyeContactRunner(config, weights)
+        elif self.backend != "cpu":
             from ...effects.base import DeviceUnavailableError
 
-            raise DeviceUnavailableError(f"EyeContactModel backend {backend!r} is not implemented in Stage 1")
+            raise DeviceUnavailableError(f"EyeContactModel backend {backend!r} is not implemented yet")
 
     def preprocess(self, rgb: np.ndarray) -> np.ndarray:
         """Resize RGB (H, W, 3) to (3, S, S) float32 in [0, 1]."""
@@ -81,6 +86,8 @@ class EyeContactModel:
 
     def infer(self, rgb: np.ndarray) -> EyeContactPrediction:
         """Estimate eye ROIs, iris offsets, blink openness, and head pose."""
+        if self._ncnn_gpu is not None:
+            return self._ncnn_gpu.infer(rgb)
         t0 = time.perf_counter()
         x = self.preprocess(rgb)
         w = self.weights
@@ -138,4 +145,6 @@ class EyeContactModel:
         )
 
     def close(self) -> None:
-        return None
+        if self._ncnn_gpu is not None:
+            self._ncnn_gpu.close()
+            self._ncnn_gpu = None

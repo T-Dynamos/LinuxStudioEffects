@@ -7,12 +7,15 @@ import unittest
 
 import numpy as np
 
+from linux_studio_effects.tui import StudioEffectsApp
 from linux_studio_effects.video import (
+    DeviceUnavailableError,
     EyeContactEffect,
     FrameContext,
     FrameGraph,
     available_effect_backends,
     create_effect,
+    is_device_available,
 )
 from linux_studio_effects.video.models.eye_contact import (
     EyeContactModel,
@@ -28,7 +31,7 @@ class EyeContactUnitTests(unittest.TestCase):
 
     def test_discovery_modes_and_set_params_validation(self) -> None:
         catalog = available_effect_backends()
-        self.assertEqual(catalog["eye_contact"], ("cpu",))
+        self.assertEqual(catalog["eye_contact"], ("cpu", "gpu"))
         eff = create_effect("eye_contact")
         self.assertIsInstance(eff, EyeContactEffect)
         self.assertEqual(eff.effect_name, "eye_contact")
@@ -129,6 +132,95 @@ class EyeContactUnitTests(unittest.TestCase):
             self.assertGreaterEqual(eff.eye_updates, 2)
         finally:
             graph.teardown()
+
+    def test_gpu_backend_parity_and_tui_controls(self) -> None:
+        cfg = get_eye_contact_config("standard", input_size=64)
+        weights = create_synthetic_weights(cfg, seed=13)
+        rgb = np.random.default_rng(13).integers(0, 256, size=(72, 128, 3), dtype=np.uint8)
+        if is_device_available("gpu"):
+            cpu_m = EyeContactModel(cfg, weights, backend="cpu")
+            gpu_m = EyeContactModel(cfg, weights, backend="gpu")
+            try:
+                cp = cpu_m.infer(rgb)
+                gp = gpu_m.infer(rgb)
+                self.assertAlmostEqual(cp.left_eye.cx, gp.left_eye.cx, delta=1e-2)
+                self.assertAlmostEqual(cp.left_eye.openness, gp.left_eye.openness, delta=1e-2)
+                self.assertAlmostEqual(cp.gaze_x, gp.gaze_x, delta=1e-2)
+                self.assertAlmostEqual(cp.yaw_deg, gp.yaw_deg, delta=0.5)
+            finally:
+                cpu_m.close()
+                gpu_m.close()
+        else:
+            with self.assertRaises(DeviceUnavailableError):
+                create_effect("eye_contact", device="gpu")
+
+        import asyncio
+        import pathlib
+        import tempfile
+        from PIL import Image
+        from textual.widgets import Button, RadioButton
+
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                img_path = pathlib.Path(td) / "in.png"
+                Image.fromarray(np.full((48, 64, 3), 128, dtype=np.uint8)).save(img_path)
+                args = __import__("argparse").Namespace(
+                    effect="background_segmentation_auto_framing",
+                    device="cpu",
+                    quality="fast",
+                    variant=None,
+                    input_size=None,
+                    mirror=False,
+                    in_size=(64, 48),
+                    fps=30.0,
+                    pixel_format=None,
+                    input_device="",
+                    output_device="",
+                    duration=0.0,
+                    image=str(img_path),
+                    frames=2,
+                    sync=True,
+                    interval=0.05,
+                    local_only=True,
+                    synthetic_weights=True,
+                    real_weights=False,
+                    blur_strength=1.0,
+                    dof_range=0.25,
+                    light_source="left",
+                    light_color_preset="warm_white",
+                    light_intensity=None,
+                    bg_mode="blur",
+                    max_zoom=2.0,
+                    lut="warm_film",
+                    lut_strength=1.0,
+                    eye_mode="standard",
+                    eye_strength=0.72,
+                    cpu_composite=False,
+                )
+                app = StudioEffectsApp(args)
+                async with app.run_test(size=(120, 48)) as pilot:
+                    await pilot.pause()
+                    app.query_one("#eff_eye_contact", RadioButton).value = True
+                    await pilot.pause()
+                    self.assertEqual(app._effect_name, "eye_contact")
+
+                    btn = app.query_one("#eye_teleprompter", Button)
+                    btn.scroll_visible(animate=False)
+                    await pilot.pause()
+                    await pilot.click("#eye_teleprompter")
+                    await pilot.pause()
+                    self.assertEqual(app._eye_mode, "teleprompter")
+                    self.assertIsNotNone(app._controller)
+                    self.assertEqual(app._controller._primary.mode, "teleprompter")
+
+                    inc = app.query_one("#eye_str_inc", Button)
+                    inc.scroll_visible(animate=False)
+                    await pilot.pause()
+                    await pilot.click("#eye_str_inc")
+                    await pilot.pause()
+                    self.assertAlmostEqual(app._eye_strength, 0.82)
+
+        asyncio.run(_run())
 
 
 if __name__ == "__main__":

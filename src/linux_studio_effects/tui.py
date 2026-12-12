@@ -196,6 +196,7 @@ _EFFECT_CHOICES = (
     "background_segmentation",
     "background_segmentation_auto_framing",
     "automatic_framing",
+    "eye_contact",
     "mirror",
     "passthrough",
 )
@@ -203,6 +204,7 @@ _EFFECT_CHOICES = (
 _LIGHT_SOURCES = ("left", "right", "top_left", "top_right", "bottom_left", "bottom_right")
 _COLOR_PRESETS = ("warm_white", "golden", "candle", "soft_white", "cool_fill")
 _BG_MODES = ("blur", "color", "matte")
+_EYE_MODES = ("standard", "teleprompter")
 
 
 class LiveControllerEffect(FrameEffect):
@@ -528,6 +530,7 @@ class StudioEffectsApp(App[None]):
         Binding("5", "select_effect('automatic_framing')", "Framing"),
         Binding("6", "select_effect('background_segmentation_auto_framing')", "BG+Frame"),
         Binding("7", "select_effect('aesthetic_lut')", "LUT"),
+        Binding("8", "select_effect('eye_contact')", "Eye"),
     ]
 
     def __init__(self, args: argparse.Namespace) -> None:
@@ -552,6 +555,8 @@ class StudioEffectsApp(App[None]):
         self._max_zoom: float = float(getattr(args, "max_zoom", 2.0))
         self._lut: str = str(getattr(args, "lut", "warm_film"))
         self._lut_strength: float = float(getattr(args, "lut_strength", 1.0))
+        self._eye_mode: str = str(getattr(args, "eye_mode", "standard"))
+        self._eye_strength: float = float(getattr(args, "eye_strength", 0.72))
 
         self._stop_event = threading.Event()
         self._stream_restart_event = threading.Event()
@@ -632,6 +637,12 @@ class StudioEffectsApp(App[None]):
                         id="lut_path_input",
                     )
                     yield Button("Load .cube", id="lut_load_btn")
+                yield Static("Eye Contact", classes="section_title")
+                with Horizontal(classes="btn_row"):
+                    for em in _EYE_MODES:
+                        yield Button(f"eye:{em}", id=f"eye_{em}", variant="primary" if em == self._eye_mode else "default")
+                    yield Button("Eye -", id="eye_str_dec")
+                    yield Button("Eye +", id="eye_str_inc")
                 yield Static(Text.from_markup(self._params_summary()), id="params_readout")
         yield RichLog(id="log_panel", markup=True, highlight=False)
         yield Footer()
@@ -705,6 +716,8 @@ class StudioEffectsApp(App[None]):
                 )
         elif eff == "aesthetic_lut":
             opts.update(lut=self._lut, strength=self._lut_strength)
+        elif eff == "eye_contact":
+            opts.update(mode=self._eye_mode, strength=self._eye_strength, async_eye=not self.args.sync)
         return create_effect(eff, device=self._device, **opts)
 
     def _log(self, msg: str) -> None:
@@ -1030,6 +1043,15 @@ class StudioEffectsApp(App[None]):
         elif bid.startswith("lut_"):
             self._apply_lut_selection(bid.removeprefix("lut_"))
             return
+        elif bid in ("eye_str_dec", "eye_str_inc"):
+            self._eye_strength = round(max(0.0, min(1.0, self._eye_strength + (-0.1 if bid == "eye_str_dec" else 0.1))), 2)
+            if self._controller and self._effect_name == "eye_contact":
+                self._controller.update_params(strength=self._eye_strength)
+        elif bid.startswith("eye_"):
+            self._eye_mode = bid.removeprefix("eye_")
+            if self._controller and self._effect_name == "eye_contact":
+                self._controller.update_params(mode=self._eye_mode, strength=self._eye_strength)
+                self._log(f"Eye Contact mode -> {self._eye_mode}")
         elif bid.startswith("res_"):
             self._in_size = _parse_size(bid.removeprefix("res_"))
             self.args.in_size = self._in_size
@@ -1113,6 +1135,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-zoom", type=float, default=2.0)
     parser.add_argument("--lut", default="warm_film")
     parser.add_argument("--lut-strength", type=float, default=1.0)
+    parser.add_argument("--eye-mode", choices=_EYE_MODES, default="standard")
+    parser.add_argument("--eye-strength", type=float, default=0.72)
     parser.add_argument("--cpu-composite", action="store_true")
     args = parser.parse_args(argv)
     StudioEffectsApp(args).run()

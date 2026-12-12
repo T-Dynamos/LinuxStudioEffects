@@ -211,6 +211,26 @@ class ModnetUnitTests(unittest.TestCase):
             with self.assertRaises(DeviceUnavailableError):
                 create_effect("background_segmentation", device="gpu")
 
+    def test_compositor_smooth_mask_transition(self) -> None:
+        from linux_studio_effects.video.kivy_compositor import get_kivy_compositor
+
+        comp = get_kivy_compositor()
+        frame = np.full((64, 64, 3), 255, dtype=np.uint8)
+        m0 = np.zeros((64, 64), dtype=np.float32)
+        m1 = np.ones((64, 64), dtype=np.float32)
+
+        # Initialize history at 0.0, then step toward 1.0 with alpha_blend=0.5 in matte mode.
+        out0 = comp.composite_background(frame, m0, "RGB3", mode="matte", alpha_blend=0.5)
+        out1 = comp.composite_background(frame, m1, "RGB3", mode="matte", alpha_blend=0.5)
+        out2 = comp.composite_background(frame, m1, "RGB3", mode="matte", alpha_blend=0.5)
+        # alpha_blend=1.0 bypasses and resets history
+        out_snap = comp.composite_background(frame, m0, "RGB3", mode="matte", alpha_blend=1.0)
+
+        self.assertLess(float(out0.mean()), 5.0)
+        self.assertTrue(110.0 < float(out1.mean()) < 145.0, msg=f"expected ~128, got {out1.mean()}")
+        self.assertTrue(175.0 < float(out2.mean()) < 210.0, msg=f"expected ~191, got {out2.mean()}")
+        self.assertLess(float(out_snap.mean()), 5.0)
+
 
 class BackgroundSegmentationNpuTests(unittest.TestCase):
     """Hardware tests verifying NPU1 MODNet parity with CPU."""

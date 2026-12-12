@@ -7,8 +7,8 @@ import time
 
 import numpy as np
 
+from ....npu.dispatch import set_npu_worker_thread
 from ...pixels import is_yuv422, model_luma_input
-from ..video_depth_anything.npu_ops import set_npu_worker_thread
 from .host_ops import extract_luma_low
 from .model import ModnetModel, SegmentationResult
 

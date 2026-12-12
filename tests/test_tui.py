@@ -21,7 +21,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "src"))
 from linux_studio_effects.npu import probe_npu
 from linux_studio_effects.tui import LiveControllerEffect, StudioEffectsApp, _ensure_loopback_device, _select_camera_mode
 from linux_studio_effects.video import FrameContext, VideoDeviceInfo, VideoMode, create_effect
-from linux_studio_effects.video.v4l2 import v4l2_loopback_config
+from linux_studio_effects.video.io.v4l2 import v4l2_loopback_config
 
 
 def _make_app_args(**overrides: object) -> argparse.Namespace:

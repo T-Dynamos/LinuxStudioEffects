@@ -14,7 +14,7 @@ from ...models.modnet import (
     get_modnet_config,
     load_from_hf,
 )
-from ...decoder import pyav_crop_resize_native
+from ...io.decoder import pyav_crop_resize_native
 from ...models.modnet.host_ops import resize_hwc_u8
 from ...models.video_depth_anything.host_ops import (
     bilinear_resize_nchw as _unused_vda_resize,  # keep package warm if needed

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from .pixels import NATIVE_PIXEL_FORMATS, native_frame
+from ..pixels import NATIVE_PIXEL_FORMATS, native_frame
 
 _AV_FORMATS = {"YUYV": "yuyv422", "UYVY": "uyvy422", "RGB3": "rgb24", "BGR3": "bgr24"}
 _YUV422_FORMATS = {"YUYV", "UYVY"}

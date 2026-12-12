@@ -27,8 +27,8 @@ from linux_studio_effects.video import (
     pick_default_loopback,
     resize_rgb,
 )
-from linux_studio_effects.video.pipeline import _colorimetry_signature
-from linux_studio_effects.video.virtual_cam import VirtualCameraConfig
+from linux_studio_effects.video.io.pipeline import _colorimetry_signature
+from linux_studio_effects.video.io.virtual_cam import VirtualCameraConfig
 
 
 class VideoPipelineUnitTests(unittest.TestCase):

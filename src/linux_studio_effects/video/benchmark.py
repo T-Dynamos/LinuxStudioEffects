@@ -7,7 +7,7 @@ import statistics
 import sys
 from dataclasses import dataclass
 
-from .camera import CameraConfig, V4L2Camera
+from .io.camera import CameraConfig, V4L2Camera
 from .deps import check_camera_deps, format_deps_report
 
 

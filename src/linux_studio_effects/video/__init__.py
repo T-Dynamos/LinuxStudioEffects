@@ -8,8 +8,8 @@ from .backend import (
     load_effect_backend,
     resolve_compute_device,
 )
-from .camera import CameraConfig, CapturedFrame, V4L2Camera
-from .capabilities import (
+from .io.camera import CameraConfig, CapturedFrame, V4L2Camera
+from .io.capabilities import (
     CameraCapabilitiesSummary,
     PixelFormatSummary,
     RecommendedMode,
@@ -19,7 +19,7 @@ from .capabilities import (
     summarize_camera_capabilities,
     summarize_device_capabilities,
 )
-from .decoder import FrameDecoder, decode_yuyv_to_rgb, has_pyav
+from .io.decoder import FrameDecoder, decode_yuyv_to_rgb, has_pyav
 from .deps import CameraDepsReport, CheckItem, check_camera_deps, format_deps_report
 from .effects.base import (
     CallableEffect,
@@ -31,8 +31,8 @@ from .effects.base import (
     FrameEffect,
     as_frame_effect,
 )
-from .pipeline import PipelineConfig, PipelineStats, VideoPipeline
-from .v4l2 import (
+from .io.pipeline import PipelineConfig, PipelineStats, VideoPipeline
+from .io.v4l2 import (
     ActiveStreamFormat,
     VideoControlInfo,
     VideoDeviceInfo,
@@ -43,7 +43,7 @@ from .v4l2 import (
     pick_default_loopback,
     query_video_device,
 )
-from .virtual_cam import (
+from .io.virtual_cam import (
     VirtualCameraConfig,
     VirtualCameraOutput,
     encode_rgb_frame,

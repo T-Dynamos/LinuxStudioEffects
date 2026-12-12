@@ -58,7 +58,7 @@ class ModnetModel:
             from ...effects.base import DeviceUnavailableError
 
             try:
-                from .npu_engine import ModnetNpuEngine
+                from .npu import ModnetNpuEngine
 
                 self._npu_engine = ModnetNpuEngine(weights)
             except DeviceUnavailableError:

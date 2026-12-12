@@ -13,8 +13,8 @@ from dataclasses import dataclass
 import numpy as np
 
 from .camera import CameraConfig, V4L2Camera
-from .effects import BUILTIN_EFFECTS, EffectChain, FrameContext, FrameEffect, as_frame_effect
-from .pixels import NATIVE_PIXEL_FORMATS, is_yuv422, resize_native
+from ..effects import BUILTIN_EFFECTS, EffectChain, FrameContext, FrameEffect, as_frame_effect
+from ..pixels import NATIVE_PIXEL_FORMATS, is_yuv422, resize_native
 from .virtual_cam import VirtualCameraConfig, VirtualCameraOutput
 
 FrameProcessor = FrameEffect | Callable[[np.ndarray], np.ndarray]

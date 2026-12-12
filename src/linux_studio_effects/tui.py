@@ -39,7 +39,7 @@ from .video import (
     query_video_device,
 )
 from .video.pixels import NATIVE_PIXEL_FORMATS
-from .video.v4l2 import create_loopback_device
+from .video.io.v4l2 import create_loopback_device
 
 
 def _parse_size(value: str) -> tuple[int, int]:

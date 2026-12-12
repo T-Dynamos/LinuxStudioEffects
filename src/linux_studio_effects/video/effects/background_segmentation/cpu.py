@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import time
 
 import numpy as np
 
@@ -23,7 +24,7 @@ from ...models.modnet.host_ops import (
 )
 from ...models.video_depth_anything import host_ops as vda_host_ops
 from ...pixels import NATIVE_PIXEL_FORMATS, channels_to_frame, frame_to_channels, is_yuv422
-from ...virtual_cam import encode_rgb_frame, encode_rgb_to_yuyv, resize_rgb
+from ...io.virtual_cam import encode_rgb_frame, encode_rgb_to_yuyv, resize_rgb
 from ..base import ComputeDevice, FrameContext, FrameEffect
 
 _QUALITY_PRESETS: dict[str, dict[str, object]] = {
@@ -134,6 +135,7 @@ class BackgroundSegmentationEffect(FrameEffect):
         self._model: ModnetModel | None = None
         self.last_result: SegmentationResult | None = None
         self.last_alpha: np.ndarray | None = None
+        self._last_composite_t: float | None = None
 
     def set_params(self, **params: object) -> BackgroundSegmentationEffect:
         """Validate and update live segmentation mode, background source, and refinement parameters."""
@@ -182,6 +184,7 @@ class BackgroundSegmentationEffect(FrameEffect):
             new_async = bool(params["async_matte"])
             if getattr(self, "async_matte", False) and not new_async:
                 self._worker.stop()
+                self._last_composite_t = None
             self.async_matte = new_async
         if "matte_interval_s" in params:
             val = float(params["matte_interval_s"])  # type: ignore[arg-type]
@@ -214,6 +217,7 @@ class BackgroundSegmentationEffect(FrameEffect):
         self._cached_alpha_key = None
         self._cached_alpha_full = None
         self.last_alpha = None
+        self._last_composite_t = None
         if self._model is None:
             if self._explicit_weights is not None:
                 weights = self._explicit_weights
@@ -349,6 +353,14 @@ class BackgroundSegmentationEffect(FrameEffect):
 
         from ...kivy_compositor import get_kivy_compositor
 
+        if self.async_matte:
+            now = time.perf_counter()
+            dt = (now - self._last_composite_t) if self._last_composite_t is not None else 0.0
+            self._last_composite_t = now
+            alpha_blend = 1.0 if dt <= 0.0 else float(np.clip(1.0 - np.exp(-dt / 0.06), 0.15, 0.95))
+        else:
+            alpha_blend = 1.0
+
         return get_kivy_compositor().composite_background(
             frame,
             alpha_full,
@@ -358,6 +370,7 @@ class BackgroundSegmentationEffect(FrameEffect):
             blur_passes=self.blur_passes,
             bg_channels=bg_channels,
             bg_color=self.background_color,
+            alpha_blend=alpha_blend,
         )
 
     def apply_alpha_background(
@@ -421,6 +434,7 @@ class BackgroundSegmentationEffect(FrameEffect):
         self._cached_alpha_key = None
         self._cached_alpha_full = None
         self.last_alpha = None
+        self._last_composite_t = None
         self._bg_channels_cache.clear()
         self._color_channels_cache.clear()
         self._frame_shape = None

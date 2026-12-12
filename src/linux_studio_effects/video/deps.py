@@ -8,8 +8,8 @@ import shutil
 import subprocess
 from dataclasses import dataclass
 
-from .decoder import has_pyav
-from .v4l2 import VideoDeviceInfo, list_video_devices, pick_default_camera
+from .io.decoder import has_pyav
+from .io.v4l2 import VideoDeviceInfo, list_video_devices, pick_default_camera
 
 
 @dataclass(frozen=True)

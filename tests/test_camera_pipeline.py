@@ -20,7 +20,7 @@ from linux_studio_effects.video import (
     format_benchmark_result,
     format_deps_report,
 )
-from linux_studio_effects.video.v4l2 import (
+from linux_studio_effects.video.io.v4l2 import (
     v4l2_buffer,
     v4l2_capability,
     v4l2_fmtdesc,

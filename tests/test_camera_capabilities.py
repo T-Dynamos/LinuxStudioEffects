@@ -22,7 +22,7 @@ from linux_studio_effects.video import (
     summarize_camera_capabilities,
     summarize_device_capabilities,
 )
-from linux_studio_effects.video.v4l2 import (
+from linux_studio_effects.video.io.v4l2 import (
     V4L2_CAP_EXT_PIX_FORMAT,
     V4L2_CAP_META_CAPTURE,
     V4L2_CAP_STREAMING,

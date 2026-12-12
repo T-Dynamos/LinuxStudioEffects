@@ -168,6 +168,37 @@ class KivyOffscreenCompositor:
     def __init__(self) -> None:
         self._gl = _GlWorker()
         self._uploaded_lut_key: tuple[str, int, int] | None = None
+        self._bg_alpha_hist: tuple[int, int] | None = None
+
+    def _smooth_bg_alpha_gl(self, target_tex: Any, w: int, h: int, alpha_blend: float) -> Any:
+        if alpha_blend >= 0.999 or alpha_blend <= 0.0:
+            self._bg_alpha_hist = None
+            return target_tex
+        disp_fbo, disp_rect, _ = self._gl.get_fbo("bg_alpha_disp", w, h, _load_shader("passthrough"), float16=True)
+        if self._bg_alpha_hist != (w, h):
+            disp_rect.texture = target_tex
+            disp_fbo.draw()
+            self._bg_alpha_hist = (w, h)
+            return disp_fbo.texture
+        prev_fbo, prev_rect, _ = self._gl.get_fbo("bg_alpha_prev", w, h, _load_shader("passthrough"), float16=True)
+        prev_rect.texture = disp_fbo.texture
+        prev_fbo.draw()
+        blend_fbo, blend_rect, blend_binds = self._gl.get_fbo(
+            "bg_alpha_blend",
+            w,
+            h,
+            _load_shader("alpha_blend"),
+            extra_bindings=1,
+            float16=True,
+        )
+        blend_binds[0].texture = target_tex
+        blend_rect.texture = prev_fbo.texture
+        blend_fbo["u_target"] = 1
+        blend_fbo["u_blend"] = float(alpha_blend)
+        blend_fbo.draw()
+        disp_rect.texture = blend_fbo.texture
+        disp_fbo.draw()
+        return disp_fbo.texture
 
     def _upload_native_gl(self, frame: np.ndarray, fmt: str) -> tuple[Any, int, int]:
         h = frame.shape[0]
@@ -253,6 +284,7 @@ class KivyOffscreenCompositor:
         blur_passes: tuple[int, int, int] = (3, 6, 12),
         bg_channels: np.ndarray | None = None,
         bg_color: tuple[int, int, int] = (0, 0, 0),
+        alpha_blend: float = 1.0,
     ) -> np.ndarray:
         fmt = fmt.upper()
         if fmt not in NATIVE_PIXEL_FORMATS:
@@ -261,6 +293,7 @@ class KivyOffscreenCompositor:
         def _run() -> np.ndarray:
             h, w = alpha_full.shape
             alpha_tex = self._upload_f32_gl("bg_alpha", alpha_full)
+            alpha_tex = self._smooth_bg_alpha_gl(alpha_tex, w, h, alpha_blend)
             yuv = is_yuv422(fmt)
 
             if mode == "matte":

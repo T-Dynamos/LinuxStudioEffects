@@ -20,7 +20,7 @@ from linux_studio_effects.video import (
     pick_default_camera,
     pick_default_loopback,
 )
-from linux_studio_effects.video.models.video_depth_anything import (
+from linux_studio_effects.models.video_depth_anything import (
     VideoDepthAnythingModel,
     create_synthetic_weights,
     depth_to_colormap_rgb,

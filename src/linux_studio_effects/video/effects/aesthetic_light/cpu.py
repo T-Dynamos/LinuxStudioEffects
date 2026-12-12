@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import numpy as np
 
-from ...models.video_depth_anything import host_ops as vda_host_ops
-from ...models.video_depth_anything.weights import VideoDepthWeights
+from ....models.video_depth_anything import host_ops as vda_host_ops
+from ....models.video_depth_anything.weights import VideoDepthWeights
 from ...pixels import NATIVE_PIXEL_FORMATS, is_yuv422, pack_yuv422, split_yuv422
 from ..base import ComputeDevice
 from ..portrait_light.cpu import (

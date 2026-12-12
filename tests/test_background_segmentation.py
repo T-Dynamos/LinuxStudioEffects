@@ -32,7 +32,7 @@ from linux_studio_effects.video.effects.background_segmentation_auto_framing.npu
     BackgroundSegmentationAutoFramingEffect as NpuBgSegAutoFramingEffect,
 )
 from linux_studio_effects.video.effects.mirror.cpu import MirrorEffect
-from linux_studio_effects.video.models.modnet import (
+from linux_studio_effects.models.modnet import (
     ModnetModel,
     create_synthetic_weights,
     get_modnet_config,

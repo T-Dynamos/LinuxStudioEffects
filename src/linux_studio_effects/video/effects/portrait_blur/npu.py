@@ -7,8 +7,8 @@ from typing import Any
 import numpy as np
 from ml_dtypes import bfloat16
 
-from ...models.video_depth_anything import host_ops
-from ...models.video_depth_anything.npu_ops import NPU_DISPATCH_LOCK, render_priority
+from ....models.video_depth_anything import host_ops
+from ....models.video_depth_anything.npu_ops import NPU_DISPATCH_LOCK, render_priority
 from ..base import ComputeDevice
 from .cpu import PortraitBlurEffect as _CpuPortraitBlurEffect
 

@@ -9,8 +9,8 @@ import time
 
 import numpy as np
 
-from ...effects.base import DeviceUnavailableError
-from ...pixels import resize_native
+from ...video.effects.base import DeviceUnavailableError
+from ...video.pixels import resize_native
 from .config import EyeContactConfig
 from .model import EyeContactPrediction, EyeRegion, _sigmoid
 from .weights import EyeContactWeights

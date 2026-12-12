@@ -27,7 +27,7 @@ from linux_studio_effects.video.effects.aesthetic_light.npu import (
     AestheticLightEffect as NpuAestheticLightEffect,
 )
 from linux_studio_effects.video.effects.mirror.cpu import MirrorEffect
-from linux_studio_effects.video.models.video_depth_anything import (
+from linux_studio_effects.models.video_depth_anything import (
     create_synthetic_weights,
     get_video_depth_config,
 )

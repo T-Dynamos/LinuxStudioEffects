@@ -14,7 +14,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "src"))
 import linux_studio_effects  # noqa: E402 - initializes 1-thread defaults
 import numpy as np  # noqa: E402 - import after 1-thread BLAS/OMP defaults
 from linux_studio_effects.npu import probe_npu  # noqa: E402
-from linux_studio_effects.video.models.modnet import (  # noqa: E402
+from linux_studio_effects.models.modnet import (  # noqa: E402
     ModnetModel,
     create_synthetic_weights,
     get_modnet_config,

@@ -717,7 +717,14 @@ class StudioEffectsApp(App[None]):
         elif eff == "aesthetic_lut":
             opts.update(lut=self._lut, strength=self._lut_strength)
         elif eff == "eye_contact":
-            opts.update(mode=self._eye_mode, strength=self._eye_strength, async_eye=not self.args.sync)
+            use_real = getattr(self.args, "real_weights", False) or (not getattr(self.args, "synthetic_weights", False))
+            opts.update(
+                mode=self._eye_mode,
+                strength=self._eye_strength,
+                use_real_weights=use_real,
+                local_files_only=self.args.local_only,
+                async_eye=not self.args.sync,
+            )
         return create_effect(eff, device=self._device, **opts)
 
     def _log(self, msg: str) -> None:

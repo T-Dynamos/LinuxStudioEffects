@@ -10,7 +10,7 @@ from typing import Any, Iterator
 import numpy as np
 from ml_dtypes import bfloat16
 
-from ....npu.dispatch import (
+from ...npu.dispatch import (
     NPU_DISPATCH_LOCK,
     render_priority,
     set_npu_worker_thread,

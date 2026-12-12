@@ -7,7 +7,7 @@ import time
 
 import numpy as np
 
-from ...pixels import resize_native
+from ...video.pixels import resize_native
 from .config import EyeContactConfig
 from .weights import EyeContactWeights
 
@@ -64,17 +64,41 @@ def _sigmoid(x: float) -> float:
 class EyeContactModel:
     """CPU/GPU/NPU eye-landmark and gaze estimator."""
 
-    def __init__(self, config: EyeContactConfig, weights: EyeContactWeights, *, backend: str = "cpu") -> None:
+    def __init__(
+        self,
+        config: EyeContactConfig,
+        weights: EyeContactWeights | None = None,
+        *,
+        backend: str = "cpu",
+        use_real_weights: bool = False,
+        local_files_only: bool = False,
+    ) -> None:
         self.config = config
-        self.weights = weights
         self.backend = backend.lower().strip()
+        self._mp_pipeline = None
         self._ncnn_gpu = None
+        if weights is None and use_real_weights:
+            from .mediapipe_eye import MediaPipeEyePipeline
+
+            self._mp_pipeline = MediaPipeEyePipeline(
+                config,
+                backend=self.backend,
+                local_files_only=local_files_only,
+            )
+            self.weights = None
+            return
+
+        if weights is None:
+            from .weights import create_synthetic_weights
+
+            weights = create_synthetic_weights(config)
+        self.weights = weights
         if self.backend == "gpu":
             from .ncnn_gpu import NcnnEyeContactRunner
 
             self._ncnn_gpu = NcnnEyeContactRunner(config, weights)
         elif self.backend != "cpu":
-            from ...effects.base import DeviceUnavailableError
+            from ...video.effects.base import DeviceUnavailableError
 
             raise DeviceUnavailableError(f"EyeContactModel backend {backend!r} is not implemented yet")
 
@@ -86,8 +110,11 @@ class EyeContactModel:
 
     def infer(self, rgb: np.ndarray) -> EyeContactPrediction:
         """Estimate eye ROIs, iris offsets, blink openness, and head pose."""
+        if self._mp_pipeline is not None:
+            return self._mp_pipeline.infer(rgb)
         if self._ncnn_gpu is not None:
             return self._ncnn_gpu.infer(rgb)
+        assert self.weights is not None
         t0 = time.perf_counter()
         x = self.preprocess(rgb)
         w = self.weights
@@ -145,6 +172,9 @@ class EyeContactModel:
         )
 
     def close(self) -> None:
+        if self._mp_pipeline is not None:
+            self._mp_pipeline.close()
+            self._mp_pipeline = None
         if self._ncnn_gpu is not None:
             self._ncnn_gpu.close()
             self._ncnn_gpu = None

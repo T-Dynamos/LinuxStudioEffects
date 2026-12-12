@@ -7,8 +7,8 @@ import time
 
 import numpy as np
 
-from ....npu.dispatch import set_npu_worker_thread
-from ...pixels import model_luma_input
+from ...npu.dispatch import set_npu_worker_thread
+from ...video.pixels import model_luma_input
 from .model import EyeContactModel, EyeContactPrediction
 
 

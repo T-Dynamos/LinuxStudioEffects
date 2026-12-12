@@ -37,7 +37,7 @@ from linux_studio_effects.video import (
     pick_default_loopback,
     resize_rgb,
 )
-from linux_studio_effects.video.models.video_depth_anything import (
+from linux_studio_effects.models.video_depth_anything import (
     VideoDepthAnythingModel,
     depth_to_colormap_rgb,
     get_video_depth_config,

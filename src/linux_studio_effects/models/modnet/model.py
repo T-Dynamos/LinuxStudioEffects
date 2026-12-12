@@ -41,7 +41,7 @@ class ModnetModel:
         self._npu_engine: Any = None
         self._ncnn_gpu: Any = None
         if self.backend == "gpu":
-            from ...effects.base import DeviceUnavailableError
+            from ...video.effects.base import DeviceUnavailableError
 
             try:
                 import ncnn
@@ -55,7 +55,7 @@ class ModnetModel:
             except Exception as exc:
                 raise DeviceUnavailableError("MODNet GPU backend requires ncnn with a Vulkan GPU") from exc
         elif self.backend == "npu":
-            from ...effects.base import DeviceUnavailableError
+            from ...video.effects.base import DeviceUnavailableError
 
             try:
                 from .npu import ModnetNpuEngine

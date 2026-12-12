@@ -7,7 +7,7 @@ import time
 
 import numpy as np
 
-from ...models.modnet import (
+from ....models.modnet import (
     AsyncModnetWorker,
     ModnetConfig,
     ModnetModel,
@@ -17,12 +17,12 @@ from ...models.modnet import (
     get_modnet_config,
     load_from_hf,
 )
-from ...models.modnet.host_ops import (
+from ....models.modnet.host_ops import (
     bilinear_resize_clamp01,
     extract_luma_low,
     resize_hwc_u8,
 )
-from ...models.video_depth_anything import host_ops as vda_host_ops
+from ....models.video_depth_anything import host_ops as vda_host_ops
 from ...pixels import NATIVE_PIXEL_FORMATS, channels_to_frame, frame_to_channels, is_yuv422
 from ...io.virtual_cam import encode_rgb_frame, encode_rgb_to_yuyv, resize_rgb
 from ..base import ComputeDevice, FrameContext, FrameEffect

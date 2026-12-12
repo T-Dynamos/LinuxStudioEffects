@@ -25,7 +25,7 @@ from linux_studio_effects.video.effects.portrait_blur.cpu import (
     _build_bilinear_plan,
 )
 from linux_studio_effects.video.effects.portrait_blur.npu import PortraitBlurEffect as NpuPortraitBlurEffect
-from linux_studio_effects.video.models.video_depth_anything import (
+from linux_studio_effects.models.video_depth_anything import (
     NpuMatMulExecutor,
     VideoDepthAnythingModel,
     analyze_feasibility,

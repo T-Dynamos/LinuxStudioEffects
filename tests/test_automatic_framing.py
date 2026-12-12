@@ -27,7 +27,7 @@ from linux_studio_effects.video.effects.automatic_framing.npu import (
     AutomaticFramingEffect as NpuAutomaticFramingEffect,
 )
 from linux_studio_effects.video.effects.mirror.cpu import MirrorEffect
-from linux_studio_effects.video.models.modnet import create_synthetic_weights, get_modnet_config
+from linux_studio_effects.models.modnet import create_synthetic_weights, get_modnet_config
 
 
 class AutomaticFramingUnitTests(unittest.TestCase):

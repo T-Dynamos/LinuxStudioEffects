@@ -7,7 +7,7 @@ import time
 
 import numpy as np
 
-from ...pixels import model_luma_input
+from ...video.pixels import model_luma_input
 from . import npu_ops
 from .model import InferenceResult, VideoDepthAnythingModel
 

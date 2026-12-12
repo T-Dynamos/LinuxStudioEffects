@@ -12,7 +12,7 @@ from typing import Any
 
 import numpy as np
 
-from ...effects.base import DeviceUnavailableError
+from ...video.effects.base import DeviceUnavailableError
 from .config import VideoDepthConfig
 from .weights import RefineNetWeights, ResidualConvWeights, VideoDepthWeights
 

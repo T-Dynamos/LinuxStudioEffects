@@ -17,12 +17,12 @@ if str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
 
 from linux_studio_effects.video import is_device_available
-from linux_studio_effects.video.models.modnet.config import get_modnet_config
-from linux_studio_effects.video.models.modnet.model import ModnetModel
-from linux_studio_effects.video.models.modnet.weights import create_synthetic_weights as create_modnet_weights
-from linux_studio_effects.video.models.video_depth_anything.config import get_video_depth_config
-from linux_studio_effects.video.models.video_depth_anything.model import VideoDepthAnythingModel
-from linux_studio_effects.video.models.video_depth_anything.weights import create_synthetic_weights as create_vda_weights
+from linux_studio_effects.models.modnet.config import get_modnet_config
+from linux_studio_effects.models.modnet.model import ModnetModel
+from linux_studio_effects.models.modnet.weights import create_synthetic_weights as create_modnet_weights
+from linux_studio_effects.models.video_depth_anything.config import get_video_depth_config
+from linux_studio_effects.models.video_depth_anything.model import VideoDepthAnythingModel
+from linux_studio_effects.models.video_depth_anything.weights import create_synthetic_weights as create_vda_weights
 
 _BACKENDS = ("gpu", "cpu", "npu")
 _MODNET_QUALITIES = (("fast", 160), ("balanced", 256), ("high", 384))

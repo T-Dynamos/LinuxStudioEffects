@@ -17,7 +17,7 @@ from linux_studio_effects.video import (
     create_effect,
     is_device_available,
 )
-from linux_studio_effects.video.models.eye_contact import (
+from linux_studio_effects.models.eye_contact import (
     EyeContactModel,
     EyeContactPrediction,
     EyeRegion,
@@ -221,6 +221,29 @@ class EyeContactUnitTests(unittest.TestCase):
                     self.assertAlmostEqual(app._eye_strength, 0.82)
 
         asyncio.run(_run())
+
+    def test_real_mediapipe_cpu_vs_gpu_parity(self) -> None:
+        cfg = get_eye_contact_config("standard")
+        try:
+            cpu_m = EyeContactModel(cfg, None, backend="cpu", use_real_weights=True, local_files_only=True)
+        except FileNotFoundError:
+            self.skipTest("Cached MediaPipe eye_contact TFLite weights not present")
+
+        rgb = np.random.default_rng(17).integers(0, 256, size=(240, 320, 3), dtype=np.uint8)
+        try:
+            cp = cpu_m.infer(rgb)
+            self.assertGreaterEqual(cp.confidence, 0.0)
+            if is_device_available("gpu"):
+                gpu_m = EyeContactModel(cfg, None, backend="gpu", use_real_weights=True, local_files_only=True)
+                try:
+                    gp = gpu_m.infer(rgb)
+                    self.assertAlmostEqual(cp.confidence, gp.confidence, delta=1e-2)
+                    self.assertAlmostEqual(cp.left_eye.cx, gp.left_eye.cx, delta=1e-2)
+                    self.assertAlmostEqual(cp.right_eye.cx, gp.right_eye.cx, delta=1e-2)
+                finally:
+                    gpu_m.close()
+        finally:
+            cpu_m.close()
 
 
 if __name__ == "__main__":

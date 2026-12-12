@@ -12,7 +12,7 @@ from typing import Sequence
 
 import numpy as np
 
-from ...effects.base import DeviceUnavailableError
+from ...video.effects.base import DeviceUnavailableError
 from .config import ModnetConfig
 from . import host_ops
 from .model import SegmentationResult

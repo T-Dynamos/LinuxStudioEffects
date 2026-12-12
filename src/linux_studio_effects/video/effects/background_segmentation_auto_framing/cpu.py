@@ -6,8 +6,8 @@ from pathlib import Path
 
 import numpy as np
 
-from ...models.modnet import ModnetWeights
-from ...models.modnet.host_ops import bilinear_resize_clamp01
+from ....models.modnet import ModnetWeights
+from ....models.modnet.host_ops import bilinear_resize_clamp01
 from ...pixels import NATIVE_PIXEL_FORMATS, is_yuv422
 from ..automatic_framing.cpu import _FRAMING_PARAM_KEYS, _FramingTracker
 from ..background_segmentation.cpu import BackgroundSegmentationEffect

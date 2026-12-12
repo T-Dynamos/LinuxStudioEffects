@@ -353,7 +353,7 @@ class VideoDepthAnythingModel:
         elif hasattr(torch, "xpu") and torch.xpu.is_available():
             dev = torch.device("xpu")
         else:
-            from ...effects.base import DeviceUnavailableError
+            from ...video.effects.base import DeviceUnavailableError
 
             raise DeviceUnavailableError("PyTorch has neither CUDA/ROCm nor XPU GPU device active on this host.")
         self._torch_ctx = {"device": dev}

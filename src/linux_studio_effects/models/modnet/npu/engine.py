@@ -11,7 +11,7 @@ from ml_dtypes import bfloat16
 import numpy as np
 import pyxrt
 
-from .....npu import NPU_DISPATCH_LOCK, load_runlist_exec_fn, wait_for_npu_render_priority
+from ....npu import NPU_DISPATCH_LOCK, load_runlist_exec_fn, wait_for_npu_render_priority
 from ..config import ModnetConfig
 from ..weights import ConvLayerWeights, ModnetWeights
 from .constants import (

@@ -6,7 +6,7 @@ import time
 
 import numpy as np
 
-from ...models.eye_contact import (
+from ....models.eye_contact import (
     EYE_CONTACT_MODES,
     AsyncEyeContactWorker,
     EyeContactConfig,
@@ -94,12 +94,16 @@ class EyeContactEffect(FrameEffect):
         strength: float | None = None,
         input_size: int = 128,
         weights: EyeContactWeights | None = None,
+        use_real_weights: bool = False,
+        local_files_only: bool = False,
         async_eye: bool = True,
         eye_interval_s: float = 0.05,
     ) -> None:
         super().__init__(device=device)
         self.input_size = int(input_size)
         self._explicit_weights = weights
+        self.use_real_weights = bool(use_real_weights)
+        self.local_files_only = bool(local_files_only)
         self._worker = AsyncEyeContactWorker(interval_s=eye_interval_s)
         self._model: EyeContactModel | None = None
         self._frame_shape: tuple[int, int] | None = None
@@ -159,12 +163,26 @@ class EyeContactEffect(FrameEffect):
         self._smooth_state = None
         self._last_composite_t = None
         if self._model is None:
-            weights = (
-                self._explicit_weights
-                if self._explicit_weights is not None
-                else create_synthetic_weights(self.eye_config)
-            )
-            self._model = EyeContactModel(self.eye_config, weights, backend=self.active_device.value)
+            if self._explicit_weights is not None:
+                self._model = EyeContactModel(
+                    self.eye_config,
+                    self._explicit_weights,
+                    backend=self.active_device.value,
+                )
+            elif self.use_real_weights:
+                self._model = EyeContactModel(
+                    self.eye_config,
+                    None,
+                    backend=self.active_device.value,
+                    use_real_weights=True,
+                    local_files_only=self.local_files_only,
+                )
+            else:
+                self._model = EyeContactModel(
+                    self.eye_config,
+                    create_synthetic_weights(self.eye_config),
+                    backend=self.active_device.value,
+                )
         self._frame_shape = (height, width)
 
     @property

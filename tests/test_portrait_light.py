@@ -26,7 +26,7 @@ from linux_studio_effects.video.effects.portrait_light.cpu import (
 from linux_studio_effects.video.effects.portrait_light.npu import (
     PortraitLightEffect as NpuPortraitLightEffect,
 )
-from linux_studio_effects.video.models.video_depth_anything import (
+from linux_studio_effects.models.video_depth_anything import (
     create_synthetic_weights,
     get_video_depth_config,
 )

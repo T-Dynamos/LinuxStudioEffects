@@ -19,4 +19,4 @@ lse-ui = "linux_studio_effects.tui:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-linux_studio_effects = ["npu/**/*.cc", "video/shaders/*.frag", "video/**/*.cc", "video/effects/aesthetic_lut/luts/*.cube"]
+linux_studio_effects = ["npu/**/*.cc", "models/**/*.cc", "video/shaders/*.frag", "video/**/*.cc", "video/effects/aesthetic_lut/luts/*.cube"]

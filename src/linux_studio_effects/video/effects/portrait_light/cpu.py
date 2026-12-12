@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import numpy as np
 
-from ...models.video_depth_anything import host_ops as vda_host_ops
-from ...models.video_depth_anything.config import VideoDepthConfig, get_video_depth_config
-from ...models.video_depth_anything.model import InferenceResult, VideoDepthAnythingModel
-from ...models.video_depth_anything.weights import VideoDepthWeights, create_synthetic_weights, load_from_hf
-from ...models.video_depth_anything.worker import AsyncDepthWorker
+from ....models.video_depth_anything import host_ops as vda_host_ops
+from ....models.video_depth_anything.config import VideoDepthConfig, get_video_depth_config
+from ....models.video_depth_anything.model import InferenceResult, VideoDepthAnythingModel
+from ....models.video_depth_anything.weights import VideoDepthWeights, create_synthetic_weights, load_from_hf
+from ....models.video_depth_anything.worker import AsyncDepthWorker
 from ...pixels import (
     NATIVE_PIXEL_FORMATS,
     is_yuv422,

@@ -267,6 +267,31 @@ class BackgroundSegmentationNpuTests(unittest.TestCase):
             finally:
                 model.close()
 
+    def test_npu_async_streaming_does_not_block_on_model(self) -> None:
+        if not probe_npu().available:
+            self.skipTest("No AMD NPU available on this host")
+
+        cfg = get_modnet_config("webcam", max_size=256)
+        weights = create_synthetic_weights(cfg, seed=31)
+        eff = NpuBackgroundSegmentationEffect(max_size=256, weights=weights, async_matte=True)
+        rgb = np.random.default_rng(31).integers(0, 256, size=(720, 1280, 3), dtype=np.uint8)
+        eff.setup(1280, 720, 30.0)
+        try:
+            _ = eff.process(rgb, FrameContext(1, 0.0, 1280, 720, 30.0, pixel_format="RGB3"))
+            assert eff._model is not None and eff._model._npu_engine is not None
+            model_ms = float(eff._model._npu_engine.last_stats.get("npu_ms", 50.0))
+            times_ms: list[float] = []
+            for idx in range(1, 16):
+                t0 = time.perf_counter()
+                _ = eff.process(rgb, FrameContext(idx + 1, idx / 30.0, 1280, 720, 30.0, pixel_format="RGB3"))
+                dt_ms = (time.perf_counter() - t0) * 1000.0
+                times_ms.append(dt_ms)
+                time.sleep(max(0.0, (1.0 / 30.0) - dt_ms / 1000.0))
+            self.assertLess(float(np.median(times_ms)), model_ms * 0.5)
+            self.assertGreaterEqual(eff.matte_updates, 2)
+        finally:
+            eff.teardown()
+
 
 class BackgroundSegmentationAutoFramingTests(unittest.TestCase):
     """Tests for single-model background_segmentation_auto_framing effect."""

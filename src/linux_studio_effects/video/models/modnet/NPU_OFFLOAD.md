@@ -84,6 +84,14 @@ Putting the entire MODNet graph inside one unified 16-core XCLBIN uncovered seve
    - **Challenge**: Creating and closing one `ModnetNpuEngine` and then running a second engine triggered a segmentation fault (`exit code 139`) in `libxrt_coreutil.so.2` inside `runlist.wait()`.
    - **Fix**: Enforced explicit teardown order in `ModnetNpuEngine.close()` (dropping `img_arr`, `runlist`, `runs`, and `steps` before clearing `act_bos`, `_inst_cache`, `_wt_map`, and `_weight_bos`).
 
+9. **Async Streaming Stalled by Python GIL inside `pyxrt.runlist`**:
+   - **Challenge**: With `async_matte=True`, live 30 FPS streaming dropped to the NPU model rate (~10 FPS / ~95–101 ms per `process()` call) even when `AsyncModnetWorker` ran in a background thread. Profiling with a background heartbeat thread showed `pyxrt.runlist.execute()` (~35 ms) and `pyxrt.runlist.wait()` (~37 ms) in `.ironenv`'s pybind11 bindings held the Python GIL for the entire hardware execution window, starving the render/UI thread.
+   - **Fix**: Added a minimal cached C++ Python extension (`src/linux_studio_effects/video/models/modnet/kernels/xrt_runlist_exec.cc`, loaded via `_load_runlist_exec_fn()` with `_pybind11_conduit_v1_`) that executes `rl->execute(); rl->wait();` inside `Py_BEGIN_ALLOW_THREADS` / `Py_END_ALLOW_THREADS` (with automatic fallback if `g++` or XRT headers are unavailable). This cut background GIL pause from ~95 ms to `2.53 ms`, restoring full `30.00 FPS` live 1080p YUYV streaming (`process_med = 12.77 ms`, `cpu = 26.4%`, `matte_lag = 134.6 ms` vs CPU async `30.00 FPS`, `cpu = 103.2%`, `matte_lag = 167.6 ms`).
+
+10. **AMD-Vi `IO_PAGE_FAULT` on Boundary-Row DMA Taps**:
+    - **Challenge**: Under multi-test discovery (`unittest discover`), `OP_UP2X` (`lr16x.up` strip tail writing `+131 KB` beyond `18x24`) and boundary `OP_IM2COL_KY`/`OP_IM2COL_UNION` DMAs (`conv_lr16x.im2col`, `conv_hr2x1.im`) exceeded the fixed `_DUMMY_TAIL_ELEMS = 16384` tail by `+16 KB..+172 KB`, intermittently triggering `AMD-Vi: IO_PAGE_FAULT` and corrupted parity or `ERT_CMD_STATE_TIMEOUT` (`aie2_tdr_detect`) when neighboring userptr pages were unmapped.
+    - **Fix**: Deferred activation BO allocation in `ModnetNpuEngine._build_plan` until `_step_dma_bounds(op, params)` audits exact `(a_elems, b_elems, c_elems)` TAP extents across all steps and expands every activation `_ActBufSpec` accordingly (and asserts weight BO bounds), eliminating all `IO_PAGE_FAULT`s across all tested presets and aspect ratios.
+
 ---
 
 ## 3. Optimization Experiments & Measured Performance
@@ -110,3 +118,6 @@ Measured with `scripts/benchmark_backends.py --warmup 2 --iters 5`:
 With pretrained HuggingFace webcam weights (`examples/11_benchmark_modnet_npu.py --max-size 256 --runs 5 --real-weights --local-only` on `1280x720 -> 128x256`):
 - **NPU1**: `85.45 ms` (`npu_ms = 86.11 ms`, `copy_ms = 0.38 ms`, `147` runlist steps, **`pearson_r = 0.992399`, `mae = 0.00184`**) vs **CPU**: `91.31 ms`.
 - **Hardware NPU Telemetry (`scripts/npu_usage.py` on continuous `128x256` loop)**: `84.28 ms/frame` (`11.87 FPS`), `allocated_columns = [1, 2, 3, 4]` (`80.0%` chip / full 4x4 AIE2 array), `pcie_runtime_active_pct = 99.99%`, `cmds_per_s = 83.5`, `total_errors = 0`.
+- **1080p YUYV 30 FPS Async Streaming (`examples/11_benchmark_modnet_npu.py --max-size 256 --runs 3 --async-1080p`)**:
+  - **NPU1 async**: `eff_fps = 30.00`, `process_med = 12.77 ms` (`p95 = 19.49 ms`), `cpu = 26.4%`, `matte_lag = 134.6 ms`.
+  - **CPU async**: `eff_fps = 30.00`, `process_med = 11.67 ms` (`p95 = 17.53 ms`), `cpu = 103.2%`, `matte_lag = 167.6 ms`.

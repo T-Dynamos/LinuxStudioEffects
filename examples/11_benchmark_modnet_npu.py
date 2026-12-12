@@ -237,9 +237,7 @@ def _bench_render_1080p(max_size: int, *, has_npu: bool, run_async: bool = False
         t0 = time.perf_counter()
         eff._cached_alpha_key = None
         a_full = eff._refine_alpha(alpha_raw, yuyv, "YUYV"); t1 = time.perf_counter()
-        s1_in = modnet_host_ops.downsample2x_bg_hw4_alpha(yuyv, "YUYV", a_full); t1b = time.perf_counter()
-        s_top = eff._build_blur_pyramid_hw4(yuyv, "YUYV", a_full); t2 = time.perf_counter()
-        _ = modnet_host_ops.unpremul_upsample_bg_composite(yuyv, "YUYV", s_top, a_full, eff.blur_strength); t3 = time.perf_counter()
+        _ = eff._composite_refined_alpha(yuyv, a_full, "YUYV"); t2 = time.perf_counter()
 
         ts = []
         t_c0, t_w0 = time.process_time(), time.perf_counter()
@@ -251,7 +249,7 @@ def _bench_render_1080p(max_size: int, *, has_npu: bool, run_async: bool = False
         thrs = _thread_names()
         print(
             f"1080p YUYV bg_seg {dev.upper()} (threads={len(thrs)} {thrs}, cpu={cpu_pct:.0f}%): med={np.median(ts):.2f}ms | "
-            f"refine_uncached={(t1-t0)*1000:.2f} ds2x={(t1b-t1)*1000:.2f} g5_pyr={(t2-t1b)*1000:.2f} fused_up_comp={(t3-t2)*1000:.2f}"
+            f"refine_uncached={(t1-t0)*1000:.2f} gl_composite={(t2-t1)*1000:.2f}"
         )
         if run_async:
             # Warmup async worker briefly

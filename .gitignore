@@ -232,3 +232,4 @@ mlir-aie/
 *.insts.bin
 *.pdi
 *.elf
+elfs_main_core_*/

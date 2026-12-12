@@ -5,9 +5,16 @@
 
 from dataclasses import dataclass
 from functools import lru_cache
+import hashlib
+import importlib.util
+import os
 from pathlib import Path
+import shutil
+import subprocess
+import sysconfig
+import tempfile
 import time
-from typing import Any
+from typing import Any, Callable
 
 import aie.iron as iron
 import aie.iron.kernels as kernels
@@ -82,6 +89,67 @@ _TK = 32
 _TN = 32
 _M_BLOCK = 128  # 4 rows * 32 pixels per column block
 _DUMMY_TAIL_ELEMS = 16384  # Safe sinkhole tail (32 KB) appended to activation BOs
+
+
+@lru_cache(maxsize=1)
+def _load_runlist_exec_fn() -> Callable[[Any], None] | None:
+    """Compile and load a tiny GIL-releasing xrt::runlist execute+wait helper."""
+    src_path = Path(__file__).resolve().parent / "kernels" / "xrt_runlist_exec.cc"
+    gxx = shutil.which("g++")
+    if not src_path.is_file() or gxx is None:
+        return None
+    xrt_root = Path(os.environ["XILINX_XRT"]) if os.environ.get("XILINX_XRT") else Path(pyxrt.__file__).resolve().parents[1]
+    xrt_inc = xrt_root / "include"
+    xrt_lib = xrt_root / "lib"
+    py_inc = sysconfig.get_path("include")
+    if not (xrt_inc / "xrt" / "experimental" / "xrt_kernel.h").is_file() or not xrt_lib.is_dir() or not py_inc:
+        return None
+
+    src_bytes = src_path.read_bytes()
+    tag = hashlib.sha256(src_bytes + str(xrt_root).encode("utf-8")).hexdigest()[:16]
+    cache_dir = Path.home() / ".cache" / "linux_studio_effects"
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        cache_dir = Path(tempfile.gettempdir()) / "linux_studio_effects"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+    so_path = cache_dir / f"_xrt_runlist_exec_{tag}.so"
+    if not so_path.is_file():
+        tmp_so = cache_dir / f"_xrt_runlist_exec_{tag}.{os.getpid()}.tmp.so"
+        cmd = [
+            gxx,
+            "-O3",
+            "-shared",
+            "-fPIC",
+            f"-I{py_inc}",
+            f"-I{xrt_inc}",
+            str(src_path),
+            f"-L{xrt_lib}",
+            "-lxrt_coreutil",
+            f"-Wl,-rpath,{xrt_lib}",
+            "-o",
+            str(tmp_so),
+        ]
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            if proc.returncode != 0 or not tmp_so.is_file():
+                tmp_so.unlink(missing_ok=True)
+                return None
+            os.replace(tmp_so, so_path)
+        except OSError:
+            tmp_so.unlink(missing_ok=True)
+            return None
+
+    try:
+        spec = importlib.util.spec_from_file_location("_xrt_runlist_exec", str(so_path))
+        if spec is None or spec.loader is None:
+            return None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        fn = getattr(mod, "runlist_exec_wait", None)
+        return fn if callable(fn) else None
+    except Exception:
+        return None
 
 
 @lru_cache(maxsize=1)
@@ -1322,6 +1390,138 @@ def _build_unified_modnet_spec():
 
 
 @dataclass
+class _ActBufSpec:
+    elems: int
+    bo: pyxrt.bo | None = None
+
+
+def _tap_end(offset: int, sizes: tuple[int, ...], strides: tuple[int, ...]) -> int:
+    return offset + sum((sz - 1) * st for sz, st in zip(sizes, strides)) + 1
+
+
+def _step_dma_bounds(op: int, d: tuple[int, ...]) -> tuple[int, int, int]:
+    """Return exact minimum (a_elems, b_elems, c_elems) touched by one dispatched op step."""
+    p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11 = d + (0,) * (12 - len(d))
+    a_max = b_max = c_max = 0
+    if op == OP_MM:
+        if p0 > 0:
+            a_max = p0 * _M_BLOCK * p6
+            c_max = p0 * _M_BLOCK * p7
+            b_max = _tap_end(0, (p2, p1, 1024), (p1 * 1024, 1024, 1))
+            if p4 > 0:
+                b_max = max(b_max, p5 + 2048)
+    elif op == OP_DW3X3:
+        if p5 < 0:
+            oh_sub, n_rsub, n_s = -p5, p6, p7
+            oh_full = oh_sub * n_rsub
+            cg0, ys0 = p11 % 16, p11 // 16
+            b_max = (cg0 + 1) * 1024
+            if n_s > 0:
+                ys = ys0 + (n_s - 1) * oh_full
+                c_max = _tap_end(ys * p3 * p8 + cg0 * 64, (p10, 4, 64, 16), (64 * p8, 16, p8, 1))
+                ys_sub = ys + (n_rsub - 1) * oh_sub
+                iy0 = max(0, ys_sub * p4 - 1)
+                a_max = _tap_end(iy0 * p1 * p8 + cg0 * 64, (p9, 4, 64, 16), (64 * p8, 16, p8, 1))
+        elif p7 > 0:
+            cg0 = max(0, p6 - 1) * 4
+            b_max = p6 * 1024
+            ys = p11 + ((p7 - 1) * p5 if p7 >= 2 else 0)
+            iy0 = max(0, ys * p4 - 1)
+            a_max = _tap_end(iy0 * p1 * p8 + cg0 * 16, (p9, 4, 64, 16), (64 * p8, 16, p8, 1))
+            c_max = _tap_end(ys * p3 * p8 + cg0 * 16, (p10, 4, 64, 16), (64 * p8, 16, p8, 1))
+    elif op == OP_IM2COL_UNION:
+        if p7 > 0:
+            src_c_pad, n_taps = p9 * 32, p6 * p6
+            blk, cg = p7 - 1, p9 - 1
+            oy_blk = (blk * _M_BLOCK) // p2
+            iy_base = max(0, oy_blk * p4 - p5)
+            c_max = _tap_end(blk * _M_BLOCK * p11 + p10 + cg * n_taps * 32, (n_taps, _M_BLOCK, 32), (32, p11, 1))
+            a_max = _tap_end(iy_base * p1 * src_c_pad + cg * 32, (p8, 32, 32), (32 * src_c_pad, src_c_pad, 1))
+    elif op == OP_IM2COL_KY:
+        if p7 > 0:
+            src_c_pad, n_taps = p9 * 32, p6 * p6
+            n_s_rows = (p8 * 1024) // (p1 * src_c_pad)
+            blk, cg, ky = p7 - 1, p9 - 1, p6 - 1
+            oy_blk = (blk * _M_BLOCK) // p2
+            c_max = _tap_end(blk * _M_BLOCK * p11 + p10 + (cg * n_taps + ky * p6) * 32, (p6, _M_BLOCK, 32), (32, p11, 1))
+            if p5 < 0:
+                raw_iy = oy_blk * p4 + ky
+                iy_b_s2 = 1 if raw_iy < 1 else max(0, raw_iy - 1)
+                a_max = _tap_end(
+                    iy_b_s2 * p1 * src_c_pad + cg * 32,
+                    (n_s_rows, p1, 32),
+                    (p4 * p1 * src_c_pad, src_c_pad, 1),
+                )
+            else:
+                iy_base = max(0, oy_blk * p4 + ky - p5)
+                a_max = _tap_end(iy_base * p1 * src_c_pad + cg * 32, (p8, 32, 32), (32 * src_c_pad, src_c_pad, 1))
+    elif op == OP_IM2COL_3CH:
+        if p5 > 0:
+            blk = p5 - 1
+            oy_blk = (blk * _M_BLOCK) // p2
+            c_max = _tap_end(blk * _M_BLOCK * p9 + p8, (_M_BLOCK, 32), (p9, 1))
+            if p7 == 0:
+                iy_base = max(0, oy_blk * p4 - 1)
+                a_max = iy_base * p1 * 16 + p6 * 1024
+            elif p7 < 0:
+                n_s_rows = (p6 * 1024) // (p1 * 16)
+                raw_iy = oy_blk * p4 + 2
+                iy_b_s2 = 1 if raw_iy < 1 else max(0, raw_iy - 1)
+                a_max = _tap_end(iy_b_s2 * p1 * 16, (n_s_rows, p1, 16), (p4 * p1 * 16, 16, 1))
+            else:
+                iy_base = max(0, oy_blk * p4 + 1)
+                a_max = iy_base * p1 * 16 + p6 * 1024
+    elif op == OP_IBN_STATS:
+        a_max = p1 * 4 * p2 * 1024
+        c_max = 16384
+    elif op == OP_IBN_APPLY:
+        if p0 > 0:
+            b_max = 16384
+            a_max = c_max = p0 * 4 * p1 * 1024
+    elif op == OP_UP2X:
+        ow = p1 * 2
+        if p9 == 1 and p4 > 0:
+            cg0 = (p3 // 4 - 1) * 4
+            ys = p8 + (p4 - 1) * p2
+            iy0 = (ys - 1) // 2 if ys > 0 else 0
+            a_max = _tap_end(iy0 * p1 * p7 + cg0 * 16, (p5, 4, 64, 16), (64 * p7, 16, p7, 1))
+            c_max = _tap_end(ys * ow * p7 + cg0 * 16, (p6, 4, 64, 16), (64 * p7, 16, p7, 1))
+        elif p4 > 0:
+            cg = p3 - 1
+            ys_r = p8 + (p4 - 1) * p2
+            iy_b = (ys_r - 1) // 2 if ys_r > 0 else 0
+            a_max = _tap_end(iy_b * p1 * p7 + (p5 - 1) * 64 * p7 + cg * 16, (64, 16), (p7, 1))
+            dummy_out_off = _align_up(p0 * 2 * ow, _M_BLOCK) * p7
+            c_data = _tap_end(ys_r * ow * p7 + (p6 - 1) * 64 * p7 + cg * 16, (64, 16), (p7, 1))
+            c_dummy = _tap_end(dummy_out_off, (64, 16), (p7, 1)) if p4 % 4 != 0 else 0
+            c_max = max(c_data, c_dummy)
+    elif op == OP_DOWNSAMPLE:
+        y_off_sc = 1 if p3 == 4 else 0
+        iy_r = max(0, p0 - 1) * p3 + y_off_sc + 1
+        a_max = iy_r * p2 * 16 + p6 * 1024
+        c_data = max(0, p5 - 1) * p4 * p1 * 16 + p7 * 1024
+        dummy_ds_off = _align_up(p0 * p1, _M_BLOCK) * 16
+        c_dummy = dummy_ds_off + 1024 if p5 % 4 != 0 else 0
+        c_max = max(c_data, c_dummy)
+    elif op == OP_ADD:
+        a_max = b_max = c_max = p0 * 4096
+    elif op == OP_SE_GAP:
+        a_max = _tap_end(9 * 128, (p1, 4, 32, 32), (32 * 1280, 32, 1280, 1))
+        c_max = _tap_end(9 * 128, (4, 32, 32), (32, 1280, 1))
+    elif op == OP_MUL_C:
+        if p0 > 0:
+            b_max = 2048
+            a_max = c_max = p0 * 4096
+    elif op == OP_SIGMOID:
+        a_max = c_max = p0 * 4096
+    elif op == OP_SIGMOID_COL0:
+        if p0 > 0:
+            a_max = _tap_end((p0 - 1) * 4 * 32768, (32, 4, 1024), (1024, 32768, 1))
+            c_max = p0 * 4096
+    return a_max, b_max, c_max
+
+
+@dataclass
 class _ResolvedStep:
     name: str
     op: int
@@ -1360,6 +1560,7 @@ class ModnetNpuEngine:
         self._inst_cache: dict[tuple[int, tuple[int, ...]], tuple[pyxrt.bo, int]] = {}
         self._weight_bos: list[pyxrt.bo] = []
         self._plans: dict[tuple[int, int], _ModnetPlan] = {}
+        self._runlist_exec_fn = _load_runlist_exec_fn()
         self.last_stats: dict[str, Any] = {}
         self._init_runtime_and_weights()
 
@@ -1494,14 +1695,19 @@ class ModnetNpuEngine:
         self._wt_map[name] = (bo, k_pad, n_pad, has_bias, _act_mode_int(relu_mode))
 
     def _build_plan(self, th: int, tw: int) -> _ModnetPlan:
-        act_bos: list[pyxrt.bo] = []
-        steps: list[tuple[str, int, pyxrt.bo, pyxrt.bo, pyxrt.bo, tuple[int, ...]]] = []
+        act_specs: list[_ActBufSpec] = []
+        steps: list[tuple[str, int, Any, Any, Any, tuple[int, ...]]] = []
 
-        def buf_nhwc(h: int, w_: int, c_pad: int) -> pyxrt.bo:
+        def act_buf(n_elems: int) -> _ActBufSpec:
+            spec = _ActBufSpec(elems=n_elems)
+            act_specs.append(spec)
+            return spec
+
+        def buf_nhwc(h: int, w_: int, c_pad: int) -> _ActBufSpec:
             m_pad = _align_up(h * w_, _M_BLOCK)
-            return self._alloc_act_bo(m_pad * c_pad, act_bos)
+            return act_buf(m_pad * c_pad)
 
-        def add_mm(name: str, wt_key: str, a_bo: pyxrt.bo, m_valid: int, out_bo: pyxrt.bo, inorm_override: bool = False) -> None:
+        def add_mm(name: str, wt_key: str, a_bo: Any, m_valid: int, out_bo: Any, inorm_override: bool = False) -> None:
             w_bo, k_pad, n_pad, has_bias, act_mode = self._wt_map[wt_key]
             nb = _align_up(m_valid, _M_BLOCK) // _M_BLOCK
             kd = k_pad // _TK
@@ -1510,14 +1716,14 @@ class ModnetNpuEngine:
             eff_act = 0 if inorm_override else act_mode
             steps.append((name, OP_MM, a_bo, w_bo, out_bo, (nb, kd, nd, eff_act, has_bias, bias_off, k_pad, n_pad)))
 
-        def add_ibnorm(name: str, bo: pyxrt.bo, stats_bo: pyxrt.bo, m_valid: int, c_out: int, c_pad: int) -> None:
+        def add_ibnorm(name: str, bo: Any, stats_bo: Any, m_valid: int, c_out: int, c_pad: int) -> None:
             mt_valid = (m_valid + 31) // 32
             nb = _align_up(m_valid, _M_BLOCK) // _M_BLOCK
             tp = c_pad // 32
             steps.append((f"{name}.ibn_stats", OP_IBN_STATS, bo, stats_bo, stats_bo, (mt_valid, nb, tp, c_pad, m_valid)))
             steps.append((f"{name}.ibn_apply", OP_IBN_APPLY, bo, stats_bo, bo, (nb, tp, c_pad, m_valid, c_out)))
 
-        def add_dw(name: str, wt_key: str, in_bo: pyxrt.bo, out_bo: pyxrt.bo, h_in: int, w_in: int, stride: int) -> None:
+        def add_dw(name: str, wt_key: str, in_bo: Any, out_bo: Any, h_in: int, w_in: int, stride: int) -> None:
             w_bo, _, c_pad, _, _ = self._wt_map[wt_key]
             out_h, out_w = h_in // stride, w_in // stride
             # Pick oh_count so oh_count*out_w*16 is clean multiple of 1024 and fits obuf(6144)/ibuf(12288)
@@ -1806,11 +2012,11 @@ class ModnetNpuEngine:
             _align_up((th // 16) * (tw // 16), _M_BLOCK) * 576,
             _align_up((th // 32) * (tw // 32), _M_BLOCK) * 960,
         )
-        cur_a = self._alloc_act_bo(cur_elems, act_bos)
-        cur_b = self._alloc_act_bo(cur_elems, act_bos)
-        exp_bo = self._alloc_act_bo(exp_elems, act_bos)
-        dw_bo = self._alloc_act_bo(exp_elems, act_bos)
-        x_a = self._alloc_act_bo(_align_up(th * tw, 4096) * 32, act_bos)
+        cur_a = act_buf(cur_elems)
+        cur_b = act_buf(cur_elems)
+        exp_bo = act_buf(exp_elems)
+        dw_bo = act_buf(exp_elems)
+        x_a = act_buf(_align_up(th * tw, 4096) * 32)
         x_b = buf_nhwc(th // 2, tw // 2, 64)
         x_tmp = buf_nhwc(th // 4, tw // 4, 960)
         enc2x_bo = buf_nhwc(th // 2, tw // 2, 32)
@@ -1827,11 +2033,11 @@ class ModnetNpuEngine:
         hr4x_bo = buf_nhwc(th // 4, tw // 4, 64)
         hr2x_bo = buf_nhwc(th // 2, tw // 2, 64)
         f_bo = buf_nhwc(th, tw, 32)
-        stats_bo = self._alloc_act_bo(16 * 1024, act_bos)
+        stats_bo = act_buf(16 * 1024)
         se_a_bo = buf_nhwc(32, 1, 1280)
         se_b_bo = buf_nhwc(32, 1, 320)
         se_sig_bo = buf_nhwc(32, 1, 1280)
-        alpha_bo = self._alloc_act_bo(_align_up(th * tw, 4096), act_bos)
+        alpha_bo = act_buf(_align_up(th * tw, 4096))
 
         # Max im2col scratch size
         col_elems = max(
@@ -1841,7 +2047,7 @@ class ModnetNpuEngine:
             _align_up((th // 2) * (tw // 2), _M_BLOCK) * 576,
             _align_up(th * tw, _M_BLOCK) * 320,
         )
-        col_bo = self._alloc_act_bo(col_elems, act_bos)
+        col_bo = act_buf(col_elems)
 
         # === Backbone ===
         h2, w2 = th // 2, tw // 2
@@ -1973,11 +2179,36 @@ class ModnetNpuEngine:
         nb_sig = (n_chunks + 3) // 4
         steps.append(("alpha.sigmoid", OP_SIGMOID_COL0, x_a, x_a, alpha_bo, (nb_sig,)))
 
+        # Expand activation BO sizes to exact DMA TAP upper bounds so no stride tail triggers IOMMU faults
+        for _name, op, a_ref, b_ref, c_ref, params in steps:
+            a_req, b_req, c_req = _step_dma_bounds(op, params)
+            for ref, req in ((a_ref, a_req), (b_ref, b_req), (c_ref, c_req)):
+                if req <= 0:
+                    continue
+                if isinstance(ref, _ActBufSpec):
+                    if req > ref.elems:
+                        ref.elems = req
+                elif req * 2 > ref.size():
+                    raise RuntimeError(f"{_name} DMA bound {req * 2}B exceeds weight BO size {ref.size()}B")
+
+        act_bos: list[pyxrt.bo] = []
+        for spec in act_specs:
+            spec.bo = self._alloc_act_bo(spec.elems, act_bos)
+
+        def _unwrap_bo(ref: Any) -> pyxrt.bo:
+            if isinstance(ref, _ActBufSpec):
+                assert ref.bo is not None
+                return ref.bo
+            return ref
+
         # Compile/resolve all instructions and pack into ONE pyxrt.runlist!
         resolved_steps: list[_ResolvedStep] = []
         runs: list[pyxrt.run] = []
         runlist = pyxrt.runlist(self._hw_ctx)
-        for name, op, a_bo, b_bo, c_bo, params in steps:
+        for name, op, a_ref, b_ref, c_ref, params in steps:
+            a_bo = _unwrap_bo(a_ref)
+            b_bo = _unwrap_bo(b_ref)
+            c_bo = _unwrap_bo(c_ref)
             insts_bo, n_insts = self._get_insts_bo(op, params)
             r = pyxrt.run(self._xrt_kernel)
             r.set_arg(0, 3)
@@ -2001,13 +2232,15 @@ class ModnetNpuEngine:
                 )
             )
 
-        img_arr = np.frombuffer(img_bo.map(), dtype=bfloat16)
+        real_img_bo = _unwrap_bo(img_bo)
+        real_alpha_bo = _unwrap_bo(alpha_bo)
+        img_arr = np.frombuffer(real_img_bo.map(), dtype=bfloat16)
         return _ModnetPlan(
             th=th,
             tw=tw,
             img_arr=img_arr,
-            img_bo=img_bo,
-            alpha_bo=alpha_bo,
+            img_bo=real_img_bo,
+            alpha_bo=real_alpha_bo,
             steps=resolved_steps,
             runlist=runlist,
             act_bos=act_bos,
@@ -2040,8 +2273,18 @@ class ModnetNpuEngine:
         wait_for_npu_render_priority()
         with NPU_DISPATCH_LOCK:
             t_exec0 = time.perf_counter()
-            plan.runlist.execute()
-            plan.runlist.wait()
+            if self._runlist_exec_fn is not None:
+                try:
+                    self._runlist_exec_fn(plan.runlist)
+                except RuntimeError as exc:
+                    if "conduit returned None" not in str(exc):
+                        raise
+                    self._runlist_exec_fn = None
+                    plan.runlist.execute()
+                    plan.runlist.wait()
+            else:
+                plan.runlist.execute()
+                plan.runlist.wait()
             t_exec1 = time.perf_counter()
 
         plan.alpha_bo.sync(pyxrt.xclBOSyncDirection.XCL_BO_SYNC_BO_FROM_DEVICE)

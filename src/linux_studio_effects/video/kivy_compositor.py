@@ -602,6 +602,37 @@ class KivyOffscreenCompositor:
 
         return self._gl.call(_run)
 
+    def composite_eye_contact(
+        self,
+        frame: np.ndarray,
+        fmt: str,
+        *,
+        left_eye: tuple[float, float, float, float],
+        right_eye: tuple[float, float, float, float],
+        left_shift: tuple[float, float],
+        right_shift: tuple[float, float],
+        left_gain: float,
+        right_gain: float,
+    ) -> np.ndarray:
+        fmt = fmt.upper()
+        if fmt not in NATIVE_PIXEL_FORMATS:
+            raise ValueError(f"Unsupported pixel format {fmt!r}")
+
+        def _run() -> np.ndarray:
+            fg_tex, w, h = self._upload_native_gl(frame, fmt)
+            fbo, rect, _ = self._gl.get_fbo("eye_contact", w, h, _load_shader("eye_contact"))
+            rect.texture = fg_tex
+            fbo["u_l_eye"] = tuple(float(v) for v in left_eye)
+            fbo["u_r_eye"] = tuple(float(v) for v in right_eye)
+            fbo["u_l_shift"] = (float(left_shift[0]), float(left_shift[1]))
+            fbo["u_r_shift"] = (float(right_shift[0]), float(right_shift[1]))
+            fbo["u_l_gain"] = float(left_gain)
+            fbo["u_r_gain"] = float(right_gain)
+            fbo.draw()
+            return self._readback_fbo_gl(fbo, fmt, w, h)
+
+        return self._gl.call(_run)
+
 
 _COMPOSITOR_LOCK = threading.Lock()
 _COMPOSITOR_SINGLETON: KivyOffscreenCompositor | None = None

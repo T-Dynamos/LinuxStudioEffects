@@ -33,6 +33,7 @@ _LAZY_EFFECTS = {
         "BackgroundSegmentationAutoFramingEffect",
     ),
     "BackgroundSegmentationEffect": ("background_segmentation.cpu", "BackgroundSegmentationEffect"),
+    "EyeContactEffect": ("eye_contact.cpu", "EyeContactEffect"),
     "FastBlurEffect": ("fast_blur.cpu", "FastBlurEffect"),
     "GreyscaleEffect": ("greyscale.npu", "GreyscaleEffect"),
     "MirrorEffect": ("mirror.cpu", "MirrorEffect"),
@@ -73,6 +74,8 @@ BUILTIN_EFFECTS: dict[str, Callable[[], FrameEffect]] = {
     "automatic_framing": _factory("automatic_framing"),
     "automatic_framing_cpu": _factory("automatic_framing", "cpu"),
     "automatic_framing_npu": _factory("automatic_framing", "npu"),
+    "eye_contact": _factory("eye_contact"),
+    "eye_contact_cpu": _factory("eye_contact", "cpu"),
 }
 
 
@@ -98,6 +101,7 @@ __all__ = [
     "AutomaticFramingEffect",
     "BackgroundSegmentationAutoFramingEffect",
     "BackgroundSegmentationEffect",
+    "EyeContactEffect",
     "create_effect",
     "available_effect_backends",
     "load_effect_backend",

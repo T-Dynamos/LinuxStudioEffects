@@ -50,10 +50,10 @@ from .io.virtual_cam import (
     encode_rgb_to_yuyv,
     resize_rgb,
 )
+from .planner import PipelinePlan, PlannedStage, plan_effect_pipeline
 
 _LAZY_EFFECT_EXPORTS = {
     "BUILTIN_EFFECTS",
-    "AestheticLightEffect",
     "AestheticLutEffect",
     "AutomaticFramingEffect",
     "BackgroundSegmentationEffect",
@@ -62,8 +62,6 @@ _LAZY_EFFECT_EXPORTS = {
     "GreyscaleEffect",
     "MirrorEffect",
     "PassthroughEffect",
-    "PortraitBlurEffect",
-    "PortraitLightEffect",
 }
 
 
@@ -107,12 +105,12 @@ __all__ = [
     "FrameEffect",
     "GreyscaleEffect",
     "MirrorEffect",
-    "PortraitBlurEffect",
-    "PortraitLightEffect",
     "PassthroughEffect",
     "PipelineConfig",
+    "PipelinePlan",
     "PipelineStats",
     "PixelFormatSummary",
+    "PlannedStage",
     "RecommendedMode",
     "V4L2Camera",
     "VideoControlInfo",
@@ -139,6 +137,7 @@ __all__ = [
     "list_video_devices",
     "pick_default_camera",
     "pick_default_loopback",
+    "plan_effect_pipeline",
     "query_video_device",
     "resize_rgb",
     "resolve_compute_device",

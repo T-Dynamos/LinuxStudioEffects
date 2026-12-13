@@ -20,21 +20,24 @@ from textual import events, work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, VerticalScroll
-from textual.widgets import Button, Footer, Header, Input, RadioButton, RadioSet, RichLog, Static, Switch
+from textual.widgets import Button, Checkbox, Footer, Header, Input, RadioButton, RadioSet, RichLog, Static, Switch
 
 from .npu import probe_npu
 from .video.effects.aesthetic_lut.cpu import BUILTIN_LUT_PRESETS
 from .video import (
     ComputeDevice,
+    EffectChain,
     FrameContext,
     FrameEffect,
     PipelineConfig,
+    PipelinePlan,
     PipelineStats,
     VideoPipeline,
     available_effect_backends,
     create_effect,
     pick_default_camera,
     pick_default_loopback,
+    plan_effect_pipeline,
     query_video_device,
 )
 from .video.pixels import NATIVE_PIXEL_FORMATS
@@ -188,13 +191,11 @@ def _ensure_loopback_device(
     )
 
 _EFFECT_CHOICES = (
-    "background_segmentation_auto_framing",
     "background_segmentation",
     "automatic_framing",
     "aesthetic_lut",
     "eye_contact",
     "mirror",
-    "passthrough",
 )
 
 _LIGHT_SOURCES = ("left", "right", "top_left", "top_right", "bottom_left", "bottom_right")
@@ -253,36 +254,58 @@ class LiveControllerEffect(FrameEffect):
 
     def update_params(self, **params: object) -> None:
         with self._lock:
-            fn = getattr(self._primary, "set_params", None)
-            if callable(fn):
-                fn(**params)
+            targets = list(self._primary.effects) if isinstance(self._primary, EffectChain) else [self._primary]
+            for eff in targets:
+                fn = getattr(eff, "set_params", None)
+                if not callable(fn):
+                    continue
+                try:
+                    fn(**params)
+                except ValueError:
+                    # Chain may contain multiple effects; apply only supported params per effect.
+                    for k, v in params.items():
+                        try:
+                            fn(**{k: v})
+                        except ValueError:
+                            pass
 
     @staticmethod
     def _read_effect_lag(eff: FrameEffect, fallback_ms: float) -> tuple[float, int]:
-        for ms_attr, fr_attr in (
-            ("depth_lag_ms", "depth_lag_frames"),
-            ("matte_lag_ms", "matte_lag_frames"),
-            ("tracker_lag_ms", "tracker_lag_frames"),
-        ):
-            if hasattr(eff, ms_attr):
-                return float(getattr(eff, ms_attr)), int(getattr(eff, fr_attr, 0))
+        targets = list(eff.effects) if isinstance(eff, EffectChain) else [eff]
+        for target in targets:
+            for ms_attr, fr_attr in (
+                ("depth_lag_ms", "depth_lag_frames"),
+                ("matte_lag_ms", "matte_lag_frames"),
+                ("tracker_lag_ms", "tracker_lag_frames"),
+                ("eye_lag_ms", "eye_lag_frames"),
+            ):
+                if hasattr(target, ms_attr):
+                    return float(getattr(target, ms_attr)), int(getattr(target, fr_attr, 0))
         return fallback_ms, 0
 
     def snapshot_stats(self) -> dict[str, Any]:
         with self._lock:
             eff = self._primary
+            targets = list(eff.effects) if isinstance(eff, EffectChain) else [eff]
             samples = list(self.render_times_ms)
             med = float(np.median(samples)) if samples else (self.first_frame_ms or 0.0)
             p95 = float(np.percentile(samples, 95)) if samples else med
-            updates = int(
-                getattr(
-                    eff,
-                    "depth_updates",
-                    getattr(eff, "matte_updates", getattr(eff, "tracker_updates", 0)),
+            stage_updates: list[int] = []
+            model_ms: float | None = None
+            for t in targets:
+                u = int(
+                    getattr(
+                        t,
+                        "matte_updates",
+                        getattr(t, "tracker_updates", getattr(t, "eye_updates", 0)),
+                    )
                 )
-            )
-            res = getattr(eff, "last_result", None)
-            model_ms = float(res.total_ms) if res is not None and hasattr(res, "total_ms") else None
+                if u > 0:
+                    stage_updates.append(u)
+                res = getattr(t, "last_result", None)
+                if res is not None and hasattr(res, "total_ms"):
+                    model_ms = (model_ms or 0.0) + float(res.total_ms)
+            updates = max(stage_updates, default=0)
             return {
                 "effect": eff.name,
                 "device": eff.active_device.value,
@@ -520,16 +543,21 @@ class StudioEffectsApp(App[None]):
         Binding("m", "toggle_mirror", "Mirror"),
         Binding("1", "select_effect('background_segmentation')", "BGSeg"),
         Binding("2", "select_effect('automatic_framing')", "Framing"),
-        Binding("3", "select_effect('background_segmentation_auto_framing')", "BG+Frame"),
-        Binding("4", "select_effect('aesthetic_lut')", "LUT"),
-        Binding("5", "select_effect('eye_contact')", "Eye"),
+        Binding("3", "select_effect('aesthetic_lut')", "LUT"),
+        Binding("4", "select_effect('eye_contact')", "Eye"),
     ]
 
     def __init__(self, args: argparse.Namespace) -> None:
         super().__init__()
         self.args = args
-        self._effect_name: str = args.effect
+        raw_effects = getattr(args, "effects", None)
+        if raw_effects:
+            self._active_effects: list[str] = [e.strip() for e in str(raw_effects).split(",") if e.strip()]
+        else:
+            self._active_effects = [args.effect]
         self._device: str = args.device
+        self._current_plan: PipelinePlan = plan_effect_pipeline(self._active_effects, requested_device=self._device)
+        self._effect_name: str = "+".join(self._current_plan.effect_names) or "passthrough"
         self._quality: str = args.quality
         self._model_size: int | None = getattr(args, "input_size", None)
         _default_lvl = {"fast": 1, "balanced": 2, "high": 3}.get(self._quality, 2)
@@ -564,10 +592,10 @@ class StudioEffectsApp(App[None]):
         yield Static(Text.from_markup("[bold cyan]● READY[/] Starting pipeline..."), id="stats_banner")
         with Horizontal(id="main_row"):
             with VerticalScroll(id="left_panel"):
-                yield Static("Effect", classes="section_title")
-                with RadioSet(id="effect_radio"):
+                yield Static("Effects (Multi-Select)", classes="section_title")
+                with VerticalScroll(id="effect_checks"):
                     for name in _EFFECT_CHOICES:
-                        yield RadioButton(name, id=f"eff_{name}", value=(name == self._effect_name))
+                        yield Checkbox(name, id=f"eff_{name}", value=(name in self._active_effects))
                 yield Static("Backend", classes="section_title")
                 with RadioSet(id="device_radio"):
                     for dev in ("auto", "npu", "gpu", "cpu"):
@@ -587,33 +615,12 @@ class StudioEffectsApp(App[None]):
                         res_choices.insert(0, self._in_size)
                     for rw, rh in res_choices:
                         yield Button(f"{rw}x{rh}", id=f"res_{rw}x{rh}", variant="primary" if (rw, rh) == self._in_size else "default")
-                yield Static("Aesthetic / Portrait Light", classes="section_title")
-                with Horizontal(classes="btn_row"):
-                    for src in _LIGHT_SOURCES:
-                        yield Button(src, id=f"src_{src}", variant="primary" if src == self._light_source else "default")
-                with Horizontal(classes="btn_row"):
-                    for col in _COLOR_PRESETS:
-                        yield Button(col, id=f"col_{col}", variant="primary" if col == self._color_preset else "default")
-                with Horizontal(classes="btn_row"):
-                    yield Button("Ball: OFF", id="light_ball_toggle")
-                    yield Button("←", id="lpos_left")
-                    yield Button("↑", id="lpos_up")
-                    yield Button("↓", id="lpos_down")
-                    yield Button("→", id="lpos_right")
-                    yield Button("Z-", id="lpos_near")
-                    yield Button("Z+", id="lpos_far")
-                yield LightBallPad(self._light_pos, self._show_light_ball, id="light_pad")
-                with Horizontal(classes="btn_row"):
-                    yield Button("Int -", id="int_dec")
-                    yield Button("Int +", id="int_inc")
-                    yield Button("Blur -", id="blur_dec")
-                    yield Button("Blur +", id="blur_inc")
-                    yield Button("DoF -", id="dof_dec")
-                    yield Button("DoF +", id="dof_inc")
                 yield Static("Background Segmentation & Framing", classes="section_title")
                 with Horizontal(classes="btn_row"):
                     for m in _BG_MODES:
                         yield Button(f"bg:{m}", id=f"bg_{m}", variant="primary" if m == self._bg_mode else "default")
+                    yield Button("Blur -", id="blur_dec")
+                    yield Button("Blur +", id="blur_inc")
                     yield Button("Zoom -", id="zoom_dec")
                     yield Button("Zoom +", id="zoom_inc")
                 yield Static("Aesthetic LUT (.cube)", classes="section_title")
@@ -636,29 +643,42 @@ class StudioEffectsApp(App[None]):
                     yield Button("Eye -", id="eye_str_dec")
                     yield Button("Eye +", id="eye_str_inc")
                 yield Static(Text.from_markup(self._params_summary()), id="params_readout")
+                yield Static(Text.from_markup(self._pipeline_markup()), id="pipeline_panel")
         yield RichLog(id="log_panel", markup=True, highlight=False)
         yield Footer()
+
+    def _pipeline_markup(self) -> str:
+        plan = self._current_plan
+        if not plan.stages:
+            return "[bold cyan]Graph Pipeline:[/] passthrough (no effects selected)"
+        shared = f" | [green]shared: {', '.join(plan.shared_models)}[/]" if plan.shared_models else ""
+        lines = [
+            f"[bold cyan]Graph Pipeline[/] (score=[bold]{plan.total_score:.1f}[/], est=[yellow]{plan.estimated_ms:.1f}ms[/]{shared}):"
+        ]
+        for idx, st in enumerate(plan.stages, 1):
+            badge = f"{st.backend.upper()}+SHARED" if st.shared_from else st.backend.upper()
+            note = f" [dim]({st.reason})[/]" if st.reason else ""
+            lines.append(f"  {idx}. [bold]{st.effect_name}[/] [{badge}] {st.score:.0f}pt ~{st.estimated_ms:.1f}ms{note}")
+        return "\n".join(lines)
 
     def _params_summary(self) -> str:
         ms_txt = f"{self._model_size}px" if self._model_size is not None else "preset"
         return (
             f"Active: [bold]{self._effect_name}[/] ({self._device}, {self._quality}, model={ms_txt}, "
             f"in={self._in_size[0]}x{self._in_size[1]}, mirror={self._mirror}) | "
-            f"light={self._color_preset}@{self._light_source} pos=({self._light_pos[0]:.2f},{self._light_pos[1]:.2f},{self._light_pos[2]:.2f}) "
-            f"ball={self._show_light_ball} int={self._intensity:.2f} | "
-            f"blur={self._blur_strength:.2f} dof={self._dof_range:.2f} | bg={self._bg_mode} zoom<={self._max_zoom:.2f} | "
+            f"bg={self._bg_mode} blur={self._blur_strength:.2f} zoom<={self._max_zoom:.2f} | "
+            f"eye={self._eye_mode}@{self._eye_strength:.2f} | "
             f"lut={pathlib.Path(self._lut).name}@{self._lut_strength:.2f}"
         )
 
-    def _build_current_effect(self) -> FrameEffect:
+    def _build_single_effect(self, eff: str, backend: str) -> FrameEffect:
         is_offline = bool(self.args.image or self.args.frames)
         use_real = False if self.args.synthetic_weights else (self.args.real_weights or not (self.args.frames and not self.args.image))
         if not is_offline and not self.args.synthetic_weights:
             use_real = True
         use_async = not self.args.sync
         opts: dict[str, Any] = {}
-        eff = self._effect_name
-        if eff in ("background_segmentation", "automatic_framing", "background_segmentation_auto_framing"):
+        if eff in ("background_segmentation", "automatic_framing"):
             _, _, modnet_sz, _ = _QUALITY_LEVELS[self._quality_level]
             opts.update(
                 quality=self._quality,
@@ -668,15 +688,8 @@ class StudioEffectsApp(App[None]):
             )
             if eff == "background_segmentation":
                 opts.update(mode=self._bg_mode, blur_strength=self._blur_strength, async_matte=use_async)
-            elif eff == "automatic_framing":
-                opts.update(max_zoom=self._max_zoom, async_tracking=use_async)
             else:
-                opts.update(
-                    mode=self._bg_mode,
-                    blur_strength=self._blur_strength,
-                    max_zoom=self._max_zoom,
-                    async_matte=use_async,
-                )
+                opts.update(max_zoom=self._max_zoom, async_tracking=use_async)
         elif eff == "aesthetic_lut":
             opts.update(lut=self._lut, strength=self._lut_strength)
         elif eff == "eye_contact":
@@ -688,7 +701,21 @@ class StudioEffectsApp(App[None]):
                 local_files_only=self.args.local_only,
                 async_eye=not self.args.sync,
             )
-        return create_effect(eff, device=self._device, **opts)
+        return create_effect(eff, device=backend, **opts)
+
+    def _build_current_effect(self) -> FrameEffect:
+        self._current_plan = plan_effect_pipeline(self._active_effects, requested_device=self._device)
+        self._effect_name = "+".join(self._current_plan.effect_names) or "passthrough"
+        if not self._current_plan.stages:
+            return create_effect("passthrough", device="cpu")
+        if len(self._current_plan.stages) == 1:
+            st = self._current_plan.stages[0]
+            return self._build_single_effect(st.effect_name, st.backend)
+        built = [self._build_single_effect(st.effect_name, st.backend) for st in self._current_plan.stages]
+        chain = EffectChain(built, name=self._effect_name)
+        chain.active_device = built[0].active_device
+        chain.requested_device = built[0].requested_device
+        return chain
 
     def _log(self, msg: str) -> None:
         if not self.is_running:
@@ -855,13 +882,22 @@ class StudioEffectsApp(App[None]):
             ctrl.teardown()
 
     def _rebuild_effect(self) -> None:
+        self._current_plan = plan_effect_pipeline(self._active_effects, requested_device=self._device)
+        self._effect_name = "+".join(self._current_plan.effect_names) or "passthrough"
         self.query_one("#params_readout", Static).update(Text.from_markup(self._params_summary()))
+        panels = self.query("#pipeline_panel")
+        if panels:
+            panels.first(Static).update(Text.from_markup(self._pipeline_markup()))
         if self._controller is None:
             return
         try:
             new_eff = self._build_current_effect()
             self._controller.swap_primary(new_eff)
-            self._log(f"[green]Switched to[/] {new_eff.name}:{new_eff.active_device.value}")
+            self._update_samples.clear()
+            panels = self.query("#pipeline_panel")
+            if panels:
+                panels.first(Static).update(Text.from_markup(self._pipeline_markup()))
+            self._log(f"[green]Pipeline updated:[/] {new_eff.name}:{new_eff.active_device.value}")
         except Exception as exc:
             self._log(f"[red]Failed switch:[/] {exc}")
 
@@ -895,12 +931,23 @@ class StudioEffectsApp(App[None]):
             sliders.first(QualitySlider).set_level(self._quality_level)
         self._rebuild_effect()
 
+    def on_checkbox_changed(self, event: Checkbox.Changed) -> None:
+        cid = event.checkbox.id or ""
+        if not cid.startswith("eff_"):
+            return
+        name = cid.removeprefix("eff_")
+        if event.value:
+            if name not in self._active_effects:
+                self._active_effects.append(name)
+        else:
+            if name in self._active_effects:
+                self._active_effects.remove(name)
+        self._rebuild_effect()
+
     def on_radio_set_changed(self, event: RadioSet.Changed) -> None:
         rid = event.radio_set.id
         bid = event.pressed.id or ""
-        if rid == "effect_radio" and bid.startswith("eff_"):
-            self._effect_name = bid.removeprefix("eff_")
-        elif rid == "device_radio" and bid.startswith("dev_"):
+        if rid == "device_radio" and bid.startswith("dev_"):
             self._device = bid.removeprefix("dev_")
         else:
             return
@@ -973,36 +1020,36 @@ class StudioEffectsApp(App[None]):
         elif bid in ("int_dec", "int_inc"):
             self._intensity = round(max(0.2, min(4.0, self._intensity + (-0.2 if bid == "int_dec" else 0.2))), 2)
         elif bid in ("blur_dec", "blur_inc"):
-            max_blur = 2.0 if self._effect_name in ("background_segmentation", "background_segmentation_auto_framing") else 1.0
+            max_blur = 2.0 if "background_segmentation" in self._active_effects else 1.0
             self._blur_strength = round(max(0.0, min(max_blur, self._blur_strength + (-0.1 if bid == "blur_dec" else 0.1))), 2)
-            if self._controller and self._effect_name in ("background_segmentation", "background_segmentation_auto_framing"):
+            if self._controller and "background_segmentation" in self._active_effects:
                 self._controller.update_params(blur_strength=self._blur_strength)
         elif bid.startswith("bg_"):
             self._bg_mode = bid.removeprefix("bg_")
-            if self._controller and self._effect_name in ("background_segmentation", "background_segmentation_auto_framing"):
+            if self._controller and "background_segmentation" in self._active_effects:
                 self._controller.update_params(mode=self._bg_mode)
                 self._log(f"Segmentation mode -> {self._bg_mode}")
         elif bid in ("zoom_dec", "zoom_inc"):
             self._max_zoom = round(max(1.0, min(3.0, self._max_zoom + (-0.2 if bid == "zoom_dec" else 0.2))), 2)
-            if self._controller and self._effect_name in ("automatic_framing", "background_segmentation_auto_framing"):
+            if self._controller and "automatic_framing" in self._active_effects:
                 self._controller.update_params(max_zoom=self._max_zoom)
         elif bid == "lut_load_btn":
             self._apply_lut_selection(self.query_one("#lut_path_input", Input).value.strip())
             return
         elif bid in ("lut_str_dec", "lut_str_inc"):
             self._lut_strength = round(max(0.0, min(1.0, self._lut_strength + (-0.1 if bid == "lut_str_dec" else 0.1))), 2)
-            if self._controller and self._effect_name == "aesthetic_lut":
+            if self._controller and "aesthetic_lut" in self._active_effects:
                 self._controller.update_params(strength=self._lut_strength)
         elif bid.startswith("lut_"):
             self._apply_lut_selection(bid.removeprefix("lut_"))
             return
         elif bid in ("eye_str_dec", "eye_str_inc"):
             self._eye_strength = round(max(0.0, min(1.0, self._eye_strength + (-0.1 if bid == "eye_str_dec" else 0.1))), 2)
-            if self._controller and self._effect_name == "eye_contact":
+            if self._controller and "eye_contact" in self._active_effects:
                 self._controller.update_params(strength=self._eye_strength)
         elif bid.startswith("eye_"):
             self._eye_mode = bid.removeprefix("eye_")
-            if self._controller and self._effect_name == "eye_contact":
+            if self._controller and "eye_contact" in self._active_effects:
                 self._controller.update_params(mode=self._eye_mode, strength=self._eye_strength)
                 self._log(f"Eye Contact mode -> {self._eye_mode}")
         elif bid.startswith("res_"):
@@ -1029,7 +1076,7 @@ class StudioEffectsApp(App[None]):
                 btns = self.query(f"#lut_{preset}")
                 if btns:
                     btns.first(Button).variant = "primary" if preset == lut_value else "default"
-            if self._controller and self._effect_name == "aesthetic_lut":
+            if self._controller and "aesthetic_lut" in self._active_effects:
                 self._controller.update_params(lut=self._lut)
             self._log(f"Aesthetic LUT -> {pathlib.Path(lut_value).name}")
         except Exception as exc:
@@ -1045,8 +1092,8 @@ class StudioEffectsApp(App[None]):
         sw.value = not sw.value
 
     def action_select_effect(self, name: str) -> None:
-        btn = self.query_one(f"#eff_{name}", RadioButton)
-        btn.value = True
+        chk = self.query_one(f"#eff_{name}", Checkbox)
+        chk.value = not chk.value
 
     def on_unmount(self) -> None:
         self._stop_event.set()
@@ -1060,7 +1107,8 @@ class StudioEffectsApp(App[None]):
 def main(argv: list[str] | None = None) -> int:
     catalog = available_effect_backends()
     parser = argparse.ArgumentParser(prog="lse-ui", description="Textual interactive UI for LinuxStudioEffects")
-    parser.add_argument("--effect", choices=sorted(catalog), default="background_segmentation_auto_framing")
+    parser.add_argument("--effect", choices=sorted(catalog), default="background_segmentation")
+    parser.add_argument("--effects", default="", help="Comma-separated effects to compose into a scored graph pipeline")
     parser.add_argument("--device", choices=("auto", "cpu", "npu"), default="auto")
     parser.add_argument("--quality", choices=("fast", "balanced", "high"), default="balanced")
     parser.add_argument("--variant", choices=("small", "base", "large"))

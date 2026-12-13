@@ -5,7 +5,6 @@ Real-time camera AI effects for Linux, accelerated on **AMD Ryzen AI NPUs** via 
 ## Effects
 
 - `background_segmentation`: MODNet portrait matting for blur, image, color, or matte output (`cpu` / `gpu` / `npu`)
-- `background_segmentation_auto_framing`: MODNet portrait matting + auto framing (`cpu` / `gpu` / `npu`)
 - `automatic_framing`: MODNet portrait tracking with smooth pan, crop, and zoom (`cpu` / `gpu` / `npu`)
 - `eye_contact`: MediaPipe BlazeFace + IrisLandmark whole-eye gaze redirection (`cpu` / `gpu` / `npu`)
 - `aesthetic_lut`: 3D `.cube` film LUT color grading (`cpu`)

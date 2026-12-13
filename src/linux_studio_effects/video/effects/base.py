@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
+from typing import Any
 
 import numpy as np
 
@@ -33,6 +34,7 @@ class FrameContext:
     height: int
     fps: float
     pixel_format: str = "RGB3"
+    shared_data: dict[str, Any] = field(default_factory=dict)
 
 
 class FrameEffect(ABC):

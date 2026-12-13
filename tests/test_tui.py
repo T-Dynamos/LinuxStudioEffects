@@ -216,29 +216,22 @@ class TuiTests(unittest.TestCase):
             async with app.run_test(size=(140, 48)) as pilot:
                 await pilot.pause(0.35)
                 await pilot.press("m")
-                await pilot.click("#src_right")
-                await pilot.click("#col_golden")
-                app.query_one("#blur_inc").scroll_visible(animate=False)
+                app.query_one("#bg_color").scroll_visible(animate=False)
+                await pilot.click("#bg_color")
                 await pilot.click("#blur_inc")
                 await pilot.click("#qual_dec")
                 app.query_one("#res_1280x720").scroll_visible(animate=False)
                 await pilot.click("#res_1280x720")
-                app.query_one("#light_ball_toggle").scroll_visible(animate=False)
-                await pilot.click("#light_ball_toggle")
-                await pilot.click("#lpos_right")
                 await pilot.pause(0.35)
                 banner = str(app.query_one("#stats_banner").render())
             return app, banner
 
         app, banner_txt = asyncio.run(_drive())
         self.assertTrue(app._mirror)
-        self.assertEqual(app._light_source, "right")
-        self.assertEqual(app._color_preset, "golden")
+        self.assertEqual(app._bg_mode, "color")
         self.assertEqual(app._quality, "fast")
         self.assertEqual(app._quality_level, 0)
         self.assertEqual(app._in_size, (1280, 720))
-        self.assertTrue(app._show_light_ball)
-        self.assertGreater(app._light_pos[0], 0.40)
         self.assertAlmostEqual(app._blur_strength, 0.7, places=2)
         self.assertIsNotNone(app._controller)
         self.assertIn("video_lag=", banner_txt)
@@ -282,14 +275,40 @@ class TuiTests(unittest.TestCase):
             self.assertIn(f"background_segmentation:{dev}", banner_txt)
             self.assertIn("Effect lag vs video:", banner_txt)
 
-    def test_tui_selects_background_segmentation_auto_framing_and_controls(self) -> None:
-        args = _make_app_args(effect="mirror", device="cpu", frames=4, blur_strength=1.0, input_size=None)
+    def test_tui_multi_effect_pipeline_planner_and_ui(self) -> None:
+        from textual.widgets import Static
 
-        async def _drive() -> StudioEffectsApp:
+        from linux_studio_effects.video import plan_effect_pipeline
+
+        # Verify scoring planner orders stages, shares MODNet, and avoids NPU contention when GPU is present
+        plan = plan_effect_pipeline(
+            ["mirror", "aesthetic_lut", "eye_contact", "automatic_framing", "background_segmentation"],
+            requested_device="auto",
+            available_devices={
+                "background_segmentation": ("cpu", "gpu", "npu"),
+                "automatic_framing": ("cpu", "gpu", "npu"),
+                "eye_contact": ("cpu", "gpu", "npu"),
+                "aesthetic_lut": ("cpu",),
+                "mirror": ("cpu", "npu"),
+            },
+            probe_fn=lambda d: d in ("cpu", "gpu", "npu"),
+        )
+        self.assertEqual(
+            plan.effect_names,
+            ("background_segmentation", "automatic_framing", "eye_contact", "aesthetic_lut", "mirror"),
+        )
+        self.assertEqual(plan.stages[0].backend, "npu")
+        self.assertEqual(plan.stages[1].shared_from, "background_segmentation")
+        self.assertEqual(plan.stages[2].backend, "gpu")
+        self.assertTrue(any("MODNet" in s for s in plan.shared_models))
+
+        args = _make_app_args(effect="background_segmentation", device="cpu", frames=4, blur_strength=1.0, input_size=None)
+
+        async def _drive() -> tuple[StudioEffectsApp, str]:
             app = StudioEffectsApp(args)
             async with app.run_test(size=(140, 48)) as pilot:
                 await pilot.pause(0.3)
-                await pilot.press("3")
+                await pilot.press("2")  # toggle automatic_framing ON alongside background_segmentation
                 await pilot.pause(0.1)
                 app.query_one("#bg_color").scroll_visible(animate=False)
                 await pilot.pause(0.05)
@@ -299,15 +318,18 @@ class TuiTests(unittest.TestCase):
                 await pilot.pause(0.05)
                 await pilot.click("#blur_inc")
                 await pilot.pause(0.25)
-            return app
+                panel_txt = str(app.query_one("#pipeline_panel", Static).render())
+            return app, panel_txt
 
-        app = asyncio.run(_drive())
-        self.assertEqual(app._effect_name, "background_segmentation_auto_framing")
+        app, panel_txt = asyncio.run(_drive())
+        self.assertEqual(app._effect_name, "background_segmentation+automatic_framing")
         self.assertEqual(app._bg_mode, "color")
         self.assertAlmostEqual(app._max_zoom, 2.2, places=2)
         self.assertAlmostEqual(app._blur_strength, 1.1, places=2)
         assert app._controller is not None
-        self.assertEqual(app._controller.name, "background_segmentation_auto_framing")
+        self.assertEqual(app._controller.name, "background_segmentation+automatic_framing")
+        self.assertIn("Graph Pipeline", panel_txt)
+        self.assertIn("SHARED", panel_txt)
 
 
 if __name__ == "__main__":

@@ -109,8 +109,8 @@
 
 ## Effects, TUI, and live parameters
 
-- `background_segmentation_auto_framing` is the default startup effect in
-  `src/linux_studio_effects/tui.py`. `spotlight` and `zoom_crop` have been removed.
+- `background_segmentation` is the default startup effect in
+  `src/linux_studio_effects/tui.py`. `background_segmentation_auto_framing`, `spotlight`, and `zoom_crop` have been removed.
 - `LiveControllerEffect.update_params(**params)` forwards live TUI control
   changes to `self._primary.set_params(**params)`. Effects that support live
   parameter updates in the TUI must implement `set_params(...)`.

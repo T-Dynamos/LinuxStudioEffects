@@ -164,8 +164,10 @@ class EyeContactUnitTests(unittest.TestCase):
             with tempfile.TemporaryDirectory() as td:
                 img_path = pathlib.Path(td) / "in.png"
                 Image.fromarray(np.full((48, 64, 3), 128, dtype=np.uint8)).save(img_path)
+                from textual.widgets import Button, Checkbox
+
                 args = __import__("argparse").Namespace(
-                    effect="background_segmentation_auto_framing",
+                    effect="background_segmentation",
                     device="cpu",
                     quality="fast",
                     variant=None,
@@ -200,7 +202,8 @@ class EyeContactUnitTests(unittest.TestCase):
                 app = StudioEffectsApp(args)
                 async with app.run_test(size=(120, 48)) as pilot:
                     await pilot.pause()
-                    app.query_one("#eff_eye_contact", RadioButton).value = True
+                    app.query_one("#eff_background_segmentation", Checkbox).value = False
+                    app.query_one("#eff_eye_contact", Checkbox).value = True
                     await pilot.pause()
                     self.assertEqual(app._effect_name, "eye_contact")
 

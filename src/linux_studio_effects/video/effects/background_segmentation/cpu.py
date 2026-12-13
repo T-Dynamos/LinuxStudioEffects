@@ -425,7 +425,10 @@ class BackgroundSegmentationEffect(FrameEffect):
             async_enabled=self.async_matte,
         )
         self.last_result = res
-        return self.apply_alpha_background(frame, res.alpha, pixel_format=pixel_format)
+        out = self.apply_alpha_background(frame, res.alpha, pixel_format=pixel_format)
+        if ctx is not None:
+            ctx.shared_data["modnet_alpha"] = res.alpha
+        return out
 
     def teardown(self) -> None:
         self._worker.stop()

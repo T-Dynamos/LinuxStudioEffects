@@ -463,6 +463,10 @@ class AutomaticFramingEffect(FrameEffect):
         if ctx is not None and ctx.height != h:
             raise ValueError(f"{pixel_format} frame height mismatch ({h} != {ctx.height})")
 
+        if ctx is not None and "modnet_alpha" in ctx.shared_data:
+            self._frame_shape = (h, w)
+            return self.apply_framing(frame, ctx.shared_data["modnet_alpha"], pixel_format=pixel_format)
+
         if self._model is None or self._frame_shape != (h, w):
             self.setup(w, h, ctx.fps if ctx else 30.0)
         assert self._model is not None

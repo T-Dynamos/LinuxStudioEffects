@@ -100,9 +100,11 @@ class AestheticLutTests(unittest.TestCase):
 
                 from PIL import Image
 
+                from textual.widgets import Button, Checkbox, Input
+
                 Image.fromarray(np.full((48, 64, 3), 128, dtype=np.uint8)).save(img_path)
                 parser = __import__("argparse").Namespace(
-                    effect="background_segmentation_auto_framing",
+                    effect="background_segmentation",
                     device="cpu",
                     quality="fast",
                     variant=None,
@@ -135,7 +137,8 @@ class AestheticLutTests(unittest.TestCase):
                 app = StudioEffectsApp(parser)
                 async with app.run_test(size=(120, 48)) as pilot:
                     await pilot.pause()
-                    app.query_one("#eff_aesthetic_lut", RadioButton).value = True
+                    app.query_one("#eff_background_segmentation", Checkbox).value = False
+                    app.query_one("#eff_aesthetic_lut", Checkbox).value = True
                     await pilot.pause()
                     self.assertEqual(app._effect_name, "aesthetic_lut")
 

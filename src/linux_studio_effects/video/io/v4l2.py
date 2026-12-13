@@ -766,7 +766,7 @@ def remove_loopback_device(video_nr: int) -> None:
 def create_loopback_device(
     *,
     video_nr: int = -1,
-    card_label: str = "LinuxStudioEffects",
+    card_label: str = "LinuxStudioEffects Camera",
     exclusive_caps: bool = True,
 ) -> tuple[str, Callable[[], None]]:
     """Create a virtual v4l2loopback device via `/dev/v4l2loopback` without external helpers."""

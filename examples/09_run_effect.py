@@ -103,7 +103,7 @@ def _ensure_loopback_device(device: str):
                 "v4l2loopback is loaded but the requested device is missing; "
                 "install v4l2loopback-ctl to create and remove devices dynamically"
             )
-        _run_privileged([ctl, "add", "--name", "LinuxStudioEffects", "--exclusive-caps", "1", device])
+        _run_privileged([ctl, "add", "--name", "LinuxStudioEffects Camera", "--exclusive-caps", "1", device])
 
         def cleanup() -> None:
             _run_privileged([ctl, "delete", device])
@@ -115,7 +115,7 @@ def _ensure_loopback_device(device: str):
                 modprobe,
                 "v4l2loopback",
                 f"video_nr={number}",
-                "card_label=LinuxStudioEffects",
+                "card_label=LinuxStudioEffects Camera",
                 "exclusive_caps=1",
             ]
         )

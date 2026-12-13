@@ -227,7 +227,7 @@ class TuiTests(unittest.TestCase):
             return app, banner
 
         app, banner_txt = asyncio.run(_drive())
-        self.assertTrue(app._mirror)
+        self.assertNotIn("mirror", app._active_effects)
         self.assertEqual(app._bg_mode, "color")
         self.assertEqual(app._quality, "fast")
         self.assertEqual(app._quality_level, 0)

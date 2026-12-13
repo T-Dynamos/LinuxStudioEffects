@@ -20,7 +20,7 @@ from textual import events, work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, VerticalScroll
-from textual.widgets import Button, Checkbox, Footer, Header, Input, RadioButton, RadioSet, RichLog, Static, Switch
+from textual.widgets import Button, Checkbox, Footer, Header, Input, RadioButton, RadioSet, RichLog, Static
 
 from .npu import probe_npu
 from .video.effects.aesthetic_lut.cpu import BUILTIN_LUT_PRESETS
@@ -112,7 +112,7 @@ def _select_camera_mode(
 _ROOTLESS_V4L2_HELP = (
     "Rootless virtual camera requires either a pre-created v4l2loopback device or user access to "
     "`/dev/v4l2loopback`. One-time setup:\n"
-    "  sudo modprobe v4l2loopback\n"
+    "  sudo modprobe v4l2loopback devices=1 card_label=\"LinuxStudioEffects Camera\" exclusive_caps=1\n"
     "  echo 'KERNEL==\"v4l2loopback\", TAG+=\"uaccess\"' | sudo tee /etc/udev/rules.d/99-v4l2loopback.rules\n"
     "  echo 'SUBSYSTEM==\"video4linux\", KERNEL==\"video*\", DRIVERS==\"v4l2loopback\", TAG+=\"uaccess\"' | sudo tee -a /etc/udev/rules.d/99-v4l2loopback.rules\n"
     "  sudo udevadm control --reload-rules && sudo udevadm trigger /dev/v4l2loopback"
@@ -155,12 +155,12 @@ def _ensure_loopback_device(
     if ctrl_path.exists() and os.access(ctrl_path, os.R_OK | os.W_OK):
         if log_fn is not None:
             log_fn(f"[yellow]Creating virtual camera ({target_hint}) without root...[/]")
-        created_path, cleanup = create_loopback_device(video_nr=video_nr, card_label="LinuxStudioEffects")
+        created_path, cleanup = create_loopback_device(video_nr=video_nr, card_label="LinuxStudioEffects Camera")
     elif os.geteuid() == 0:
         modprobe = shutil.which("modprobe") or "/usr/bin/modprobe"
         nr_args = [f"video_nr={video_nr}"] if video_nr >= 0 else []
         res = subprocess.run(
-            [modprobe, "v4l2loopback", *nr_args, "card_label=LinuxStudioEffects", "exclusive_caps=1"],
+            [modprobe, "v4l2loopback", *nr_args, "card_label=LinuxStudioEffects Camera", "exclusive_caps=1"],
             check=False,
         )
         if res.returncode != 0:
@@ -600,9 +600,6 @@ class StudioEffectsApp(App[None]):
                 with RadioSet(id="device_radio"):
                     for dev in ("auto", "npu", "gpu", "cpu"):
                         yield RadioButton(dev.upper(), id=f"dev_{dev}", value=(dev == self._device))
-                with Horizontal(id="mirror_row"):
-                    yield Static("Mirror: ")
-                    yield Switch(value=self._mirror, id="mirror_switch")
             with VerticalScroll(id="controls_panel"):
                 yield Static("Quality / Model Resolution & Input Resolution", classes="section_title")
                 with Horizontal(classes="btn_row"):
@@ -953,14 +950,6 @@ class StudioEffectsApp(App[None]):
             return
         self._rebuild_effect()
 
-    def on_switch_changed(self, event: Switch.Changed) -> None:
-        if event.switch.id == "mirror_switch":
-            self._mirror = bool(event.value)
-            if self._controller is not None:
-                self._controller.set_mirror(self._mirror)
-            self.query_one("#params_readout", Static).update(Text.from_markup(self._params_summary()))
-            self._log(f"Mirror -> {self._mirror}")
-
     def _set_light_pos(self, pos: tuple[float, float, float]) -> None:
         lx = round(float(np.clip(pos[0], -1.5, 1.5)), 2)
         ly = round(float(np.clip(pos[1], -1.5, 1.5)), 2)
@@ -1088,8 +1077,7 @@ class StudioEffectsApp(App[None]):
             self._apply_lut_selection(event.value.strip())
 
     def action_toggle_mirror(self) -> None:
-        sw = self.query_one("#mirror_switch", Switch)
-        sw.value = not sw.value
+        self.action_select_effect("mirror")
 
     def action_select_effect(self, name: str) -> None:
         chk = self.query_one(f"#eff_{name}", Checkbox)

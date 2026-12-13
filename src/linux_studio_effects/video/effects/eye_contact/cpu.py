@@ -49,8 +49,9 @@ def _compute_eye_redirect(
     r_gain = float(strength) * pose_gate * r_blink
 
     def _eye_shift(eye_cx: float, eye_cy: float, rx: float, ry: float, ix: float, iy: float) -> tuple[float, float]:
+        # Natural camera-facing iris target sits slightly above vertical eye midpoint.
         dx = eye_cx - ix
-        dy = eye_cy - iy
+        dy = (eye_cy - 0.05 * ry) - iy
         # Apply deadzone normalized by eye radius
         norm = float(np.hypot(dx / max(rx, 1e-4), dy / max(ry, 1e-4)))
         if norm <= cfg.gaze_deadzone:
@@ -225,6 +226,9 @@ class EyeContactEffect(FrameEffect):
 
         from ...kivy_compositor import get_kivy_compositor
 
+        l_ir = pred.left_eye.iris_r if pred.left_eye.iris_r > 0.0 else pred.left_eye.ry * 0.72
+        r_ir = pred.right_eye.iris_r if pred.right_eye.iris_r > 0.0 else pred.right_eye.ry * 0.72
+
         return get_kivy_compositor().composite_eye_contact(
             frame,
             fmt,
@@ -234,6 +238,7 @@ class EyeContactEffect(FrameEffect):
             right_shift=r_shift,
             left_gain=l_gain,
             right_gain=r_gain,
+            iris_radii=(l_ir, r_ir),
         )
 
     def process(self, frame: np.ndarray, ctx: FrameContext | None = None) -> np.ndarray:

@@ -131,17 +131,13 @@ class EffectsUnitTests(unittest.TestCase):
             graph.add("invalid", MirrorEffect(), source="later_node")
 
     def test_builtin_cpu_effects_preserve_shape_and_dtype(self) -> None:
-        from linux_studio_effects.video.effects.portrait_blur.cpu import PortraitBlurEffect
-
         frame = np.random.default_rng(42).integers(0, 256, size=(120, 160, 3), dtype=np.uint8)
         for name, factory in BUILTIN_EFFECTS.items():
             if name.startswith((
-            "portrait_blur",
-            "background_segmentation",
-            "automatic_framing",
-            "portrait_light",
-            "aesthetic_light",
-        )):
+                "background_segmentation",
+                "automatic_framing",
+                "eye_contact",
+            )):
                 continue
             try:
                 eff = factory()
@@ -153,13 +149,6 @@ class EffectsUnitTests(unittest.TestCase):
             self.assertEqual(out.dtype, np.uint8, msg=name)
             eff.teardown()
 
-        pb = PortraitBlurEffect(variant="small", input_size=140, use_real_weights=False)
-        pb.setup(160, 120, 30.0)
-        pb_out = pb.process(frame, FrameContext(1, 0.0, 160, 120, 30.0, pixel_format="RGB3"))
-        self.assertEqual(pb_out.shape, frame.shape)
-        self.assertEqual(pb_out.dtype, np.uint8)
-        pb.teardown()
-
         from linux_studio_effects.video.effects.background_segmentation.cpu import BackgroundSegmentationEffect
 
         bs = BackgroundSegmentationEffect(max_size=128, use_real_weights=False)
@@ -170,8 +159,6 @@ class EffectsUnitTests(unittest.TestCase):
         bs.teardown()
 
         from linux_studio_effects.video.effects.automatic_framing.cpu import AutomaticFramingEffect
-        from linux_studio_effects.video.effects.portrait_light.cpu import PortraitLightEffect
-        from linux_studio_effects.video.effects.aesthetic_light.cpu import AestheticLightEffect
 
         af = AutomaticFramingEffect(max_size=128, use_real_weights=False)
         af.setup(160, 120, 30.0)
@@ -180,28 +167,12 @@ class EffectsUnitTests(unittest.TestCase):
         self.assertEqual(af_out.dtype, np.uint8)
         af.teardown()
 
-        pl = PortraitLightEffect(variant="small", input_size=140, use_real_weights=False, async_depth=False)
-        pl.setup(160, 120, 30.0)
-        pl_out = pl.process(frame, FrameContext(1, 0.0, 160, 120, 30.0, pixel_format="RGB3"))
-        self.assertEqual(pl_out.shape, frame.shape)
-        self.assertEqual(pl_out.dtype, np.uint8)
-        pl.teardown()
-
-        al = AestheticLightEffect(variant="small", input_size=140, use_real_weights=False, async_depth=False)
-        al.setup(160, 120, 30.0)
-        al_out = al.process(frame, FrameContext(1, 0.0, 160, 120, 30.0, pixel_format="RGB3"))
-        self.assertEqual(al_out.shape, frame.shape)
-        self.assertEqual(al_out.dtype, np.uint8)
-        al.teardown()
-
         self.assertIs(PassthroughEffect().process(frame), frame)
         mirrored = MirrorEffect().process(frame)
         np.testing.assert_array_equal(mirrored[:, 0], frame[:, -1])
         self.assertEqual(FastBlurEffect(scale=4, passes=2).process(frame).shape, frame.shape)
 
     def test_builtin_cpu_effects_preserve_native_yuyv(self) -> None:
-        from linux_studio_effects.video.effects.portrait_blur.cpu import PortraitBlurEffect
-
         width, height = 32, 24
         rng = np.random.default_rng(19)
         frame = rng.integers(0, 256, size=(height, width // 2, 4), dtype=np.uint8)
@@ -209,7 +180,6 @@ class EffectsUnitTests(unittest.TestCase):
         effects = (
             MirrorEffect(),
             FastBlurEffect(scale=4),
-            PortraitBlurEffect(variant="small", input_size=140, use_real_weights=False),
         )
         for effect in effects:
             effect.setup(width, height, 30.0)
@@ -222,29 +192,30 @@ class EffectsUnitTests(unittest.TestCase):
         from linux_studio_effects.video.effects.fast_blur.cpu import FastBlurEffect as CpuBlur
         from linux_studio_effects.video.effects.mirror.cpu import MirrorEffect as CpuMirror
         from linux_studio_effects.video.effects.passthrough.cpu import PassthroughEffect as CpuPass
-        from linux_studio_effects.video.effects.portrait_blur.cpu import PortraitBlurEffect as CpuPortraitBlur
+        from linux_studio_effects.video.effects.background_segmentation.cpu import BackgroundSegmentationEffect as CpuBgSeg
         from linux_studio_effects.video.effects.greyscale.npu import GreyscaleEffect as NpuGrey
-        from linux_studio_effects.video.effects.portrait_blur.npu import PortraitBlurEffect as NpuPortraitBlur
+        from linux_studio_effects.video.effects.background_segmentation.npu import BackgroundSegmentationEffect as NpuBgSeg
 
         self.assertIs(CpuBlur, FastBlurEffect)
         self.assertIs(CpuMirror, MirrorEffect)
         self.assertIs(CpuPass, PassthroughEffect)
-        self.assertEqual(CpuPortraitBlur.effect_name, "portrait_blur")
+        self.assertEqual(CpuBgSeg.effect_name, "background_segmentation")
         self.assertEqual(NpuGrey.effect_name, "greyscale")
         self.assertEqual(CpuBlur().name, "fast_blur")
         self.assertEqual(CpuMirror().name, "mirror")
         self.assertEqual(CpuPass().name, "passthrough")
-        self.assertEqual(CpuPortraitBlur.__name__, NpuPortraitBlur.__name__)
-        self.assertEqual(CpuPortraitBlur.effect_name, NpuPortraitBlur.effect_name)
+        self.assertEqual(CpuBgSeg.__name__, NpuBgSeg.__name__)
+        self.assertEqual(CpuBgSeg.effect_name, NpuBgSeg.effect_name)
         from linux_studio_effects.video import available_effect_backends
         catalog = available_effect_backends()
         self.assertNotIn("video_depth", catalog)
-        self.assertEqual(catalog["portrait_blur"], ("cpu", "gpu", "npu"))
+        self.assertNotIn("portrait_blur", catalog)
+        self.assertNotIn("portrait_light", catalog)
+        self.assertNotIn("aesthetic_light", catalog)
         self.assertEqual(catalog["background_segmentation"], ("cpu", "gpu", "npu"))
         self.assertEqual(catalog["background_segmentation_auto_framing"], ("cpu", "gpu", "npu"))
         self.assertEqual(catalog["automatic_framing"], ("cpu", "gpu", "npu"))
-        self.assertEqual(catalog["portrait_light"], ("cpu", "gpu", "npu"))
-        self.assertEqual(catalog["aesthetic_light"], ("cpu", "gpu", "npu"))
+        self.assertEqual(catalog["eye_contact"], ("cpu", "gpu", "npu"))
         self.assertEqual(catalog["greyscale"], ("npu",))
         self.assertEqual(catalog["mirror"], ("cpu", "npu"))
 

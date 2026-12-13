@@ -31,7 +31,7 @@ class EyeContactUnitTests(unittest.TestCase):
 
     def test_discovery_modes_and_set_params_validation(self) -> None:
         catalog = available_effect_backends()
-        self.assertEqual(catalog["eye_contact"], ("cpu", "gpu"))
+        self.assertEqual(catalog["eye_contact"], ("cpu", "gpu", "npu"))
         eff = create_effect("eye_contact")
         self.assertIsInstance(eff, EyeContactEffect)
         self.assertEqual(eff.effect_name, "eye_contact")
@@ -39,7 +39,7 @@ class EyeContactUnitTests(unittest.TestCase):
 
         eff.set_params(mode="teleprompter")
         self.assertEqual(eff.mode, "teleprompter")
-        self.assertAlmostEqual(eff.strength, 0.90)
+        self.assertAlmostEqual(eff.strength, 0.95)
 
         eff.set_params(strength=0.0, async_eye=False)
         rgb = np.full((48, 64, 3), 120, dtype=np.uint8)
@@ -243,6 +243,29 @@ class EyeContactUnitTests(unittest.TestCase):
                 finally:
                     gpu_m.close()
         finally:
+            cpu_m.close()
+
+    def test_real_mediapipe_npu_parity(self) -> None:
+        if not is_device_available("npu"):
+            self.skipTest("AMD NPU is not available")
+        cfg = get_eye_contact_config("standard")
+        try:
+            cpu_m = EyeContactModel(cfg, None, backend="cpu", use_real_weights=True, local_files_only=True)
+            npu_m = EyeContactModel(cfg, None, backend="npu", use_real_weights=True, local_files_only=True)
+        except FileNotFoundError:
+            self.skipTest("Cached MediaPipe eye_contact TFLite weights not present")
+
+        rgb = np.random.default_rng(17).integers(0, 256, size=(240, 320, 3), dtype=np.uint8)
+        try:
+            cp = cpu_m.infer(rgb)
+            np_pred = npu_m.infer(rgb)
+            self.assertAlmostEqual(cp.confidence, np_pred.confidence, delta=0.05)
+            self.assertAlmostEqual(cp.left_eye.cx, np_pred.left_eye.cx, delta=0.02)
+            self.assertAlmostEqual(cp.right_eye.cx, np_pred.right_eye.cx, delta=0.02)
+            eff = create_effect("eye_contact", device="npu", local_files_only=True)
+            self.assertEqual(eff.active_device.value, "npu")
+        finally:
+            npu_m.close()
             cpu_m.close()
 
 

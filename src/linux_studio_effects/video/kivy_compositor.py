@@ -613,6 +613,7 @@ class KivyOffscreenCompositor:
         right_shift: tuple[float, float],
         left_gain: float,
         right_gain: float,
+        iris_radii: tuple[float, float] | None = None,
     ) -> np.ndarray:
         fmt = fmt.upper()
         if fmt not in NATIVE_PIXEL_FORMATS:
@@ -628,6 +629,11 @@ class KivyOffscreenCompositor:
             fbo["u_r_shift"] = (float(right_shift[0]), float(right_shift[1]))
             fbo["u_l_gain"] = float(left_gain)
             fbo["u_r_gain"] = float(right_gain)
+            if iris_radii is not None:
+                fbo["u_iris_r"] = (float(iris_radii[0]), float(iris_radii[1]))
+            else:
+                fbo["u_iris_r"] = (float(left_eye[3]) * 0.72, float(right_eye[3]) * 0.72)
+            fbo["u_aspect"] = float(w) / float(max(h, 1))
             fbo.draw()
             return self._readback_fbo_gl(fbo, fmt, w, h)
 

@@ -42,25 +42,15 @@ Run any example from the repository root using `.ironenv/bin/python` (or Python 
    ./.ironenv/bin/python examples/06_npu_greyscale_camera.py
    ```
 
-7. **[07_video_depth_benchmark.py](07_video_depth_benchmark.py)** — Streaming Video Depth Anything (`Small` / `Base` / `Large`) hardware feasibility matrix, NPU vs CPU vs GPU benchmark, and optional `--live` temporally consistent depth camera stream.
-   ```bash
-   ./.ironenv/bin/python examples/07_video_depth_benchmark.py --variants small --input-size 252 --real-weights
-   ```
-
-8. **[08_live_video_depth_side_by_side.py](08_live_video_depth_side_by_side.py)** — Fastest streaming Video Depth Anything `Small` side-by-side (`[Input Video | Depth Map]`) live preview / `/dev/video4` / MP4 output.
-   ```bash
-   ./.ironenv/bin/python examples/08_live_video_depth_side_by_side.py --input-size 140 --preview
-   ```
-
-9. **[09_run_effect.py](09_run_effect.py)** — Run any discovered effect/backend on the live camera using an advertised native 1920x1080 mode at 30 fps by default. Input and output sizes must match; use `--in-size` (and the same `--out-size`, if supplied) to choose another advertised native size. A missing `/dev/videoN` output is created for this run, assigned to the invoking user, and removed on exit; module changes may prompt for `sudo`. Use `--list` to inspect effect folders, or `--frames 5` for an optional synthetic-frame check. Live `portrait_blur` uses real depth weights by default (pass `--synthetic-weights` to override).
+7. **[09_run_effect.py](09_run_effect.py)** — Run any discovered effect/backend on the live camera using an advertised native 1920x1080 mode at 30 fps by default. Input and output sizes must match; use `--in-size` (and the same `--out-size`, if supplied) to choose another advertised native size. A missing `/dev/videoN` output is created for this run, assigned to the invoking user, and removed on exit; module changes may prompt for `sudo`. Use `--list` to inspect effect folders, or `--frames 5` for an optional synthetic-frame check.
    ```bash
    ./.ironenv/bin/python examples/09_run_effect.py --list
    ./.ironenv/bin/python examples/09_run_effect.py --effect mirror
    ./.ironenv/bin/python examples/09_run_effect.py --effect mirror --in-size 1920x1080 --out-size 1920x1080
-   ./.ironenv/bin/python examples/09_run_effect.py --effect portrait_blur --device cpu
+   ./.ironenv/bin/python examples/09_run_effect.py --effect eye_contact --device npu
    ```
 
-10. **[10_benchmark_effect_backends.py](10_benchmark_effect_backends.py)** — Benchmark each discovered effect/backend on real camera frames using a matching native camera mode (or MJPG decoded via PyAV). Portrait blur uses synthetic depth weights by default unless `--real-weights` is passed.
+8. **[10_benchmark_effect_backends.py](10_benchmark_effect_backends.py)** — Benchmark each discovered effect/backend on real camera frames using a matching native camera mode (or MJPG decoded via PyAV).
     ```bash
     ./.ironenv/bin/python examples/10_benchmark_effect_backends.py --duration 3
     ```

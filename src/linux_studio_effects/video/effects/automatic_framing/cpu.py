@@ -16,9 +16,6 @@ from ....models.modnet import (
 )
 from ...io.decoder import pyav_crop_resize_native
 from ....models.modnet.host_ops import resize_hwc_u8
-from ....models.video_depth_anything.host_ops import (
-    bilinear_resize_nchw as _unused_vda_resize,  # keep package warm if needed
-)
 from ...pixels import NATIVE_PIXEL_FORMATS, channels_to_frame, frame_to_channels, is_yuv422
 from ..base import ComputeDevice, FrameContext, FrameEffect
 

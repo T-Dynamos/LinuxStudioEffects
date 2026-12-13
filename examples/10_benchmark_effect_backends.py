@@ -22,7 +22,7 @@ from linux_studio_effects.video import (
 )
 from linux_studio_effects.video.pixels import NATIVE_PIXEL_FORMATS
 
-_MODEL_EFFECTS = frozenset(("portrait_blur", "portrait_light", "aesthetic_light", "background_segmentation", "automatic_framing"))
+_MODEL_EFFECTS = frozenset(("background_segmentation", "background_segmentation_auto_framing", "automatic_framing", "eye_contact"))
 
 
 def _size(value: str) -> tuple[int, int]:
@@ -72,13 +72,7 @@ def _benchmark_one(
     try:
         process_format = pixel_format or ("YUYV" if mode.pixel_format == "MJPG" else mode.pixel_format)
         options: dict[str, object] = {}
-        if effect_name in ("portrait_blur", "portrait_light", "aesthetic_light"):
-            options.update(
-                variant=variant,
-                input_size=input_size,
-                use_real_weights=real_weights,
-            )
-        elif effect_name in ("background_segmentation", "automatic_framing"):
+        if effect_name in ("background_segmentation", "background_segmentation_auto_framing", "automatic_framing", "eye_contact"):
             options.update(use_real_weights=real_weights)
         effect = create_effect(effect_name, device=backend, **options)
         fps = max(mode.fps_options, default=30.0)

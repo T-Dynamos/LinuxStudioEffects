@@ -25,7 +25,6 @@ from .base import (
 )
 
 _LAZY_EFFECTS = {
-    "AestheticLightEffect": ("aesthetic_light.cpu", "AestheticLightEffect"),
     "AestheticLutEffect": ("aesthetic_lut.cpu", "AestheticLutEffect"),
     "AutomaticFramingEffect": ("automatic_framing.cpu", "AutomaticFramingEffect"),
     "BackgroundSegmentationAutoFramingEffect": (
@@ -38,8 +37,6 @@ _LAZY_EFFECTS = {
     "GreyscaleEffect": ("greyscale.npu", "GreyscaleEffect"),
     "MirrorEffect": ("mirror.cpu", "MirrorEffect"),
     "PassthroughEffect": ("passthrough.cpu", "PassthroughEffect"),
-    "PortraitBlurEffect": ("portrait_blur.cpu", "PortraitBlurEffect"),
-    "PortraitLightEffect": ("portrait_light.cpu", "PortraitLightEffect"),
 }
 
 
@@ -53,17 +50,8 @@ BUILTIN_EFFECTS: dict[str, Callable[[], FrameEffect]] = {
     "mirror": _factory("mirror"),
     "blur": _factory("fast_blur"),
     "greyscale": _factory("greyscale"),
-    "portrait_blur": _factory("portrait_blur"),
-    "portrait_blur_cpu": _factory("portrait_blur", "cpu"),
-    "portrait_blur_npu": _factory("portrait_blur", "npu"),
-    "portrait_light": _factory("portrait_light"),
-    "portrait_light_cpu": _factory("portrait_light", "cpu"),
-    "portrait_light_npu": _factory("portrait_light", "npu"),
-    "aesthetic_light": _factory("aesthetic_light"),
-    "aesthetic_light_cpu": _factory("aesthetic_light", "cpu"),
     "aesthetic_lut": _factory("aesthetic_lut"),
     "aesthetic_lut_cpu": _factory("aesthetic_lut", "cpu"),
-    "aesthetic_light_npu": _factory("aesthetic_light", "npu"),
     "background_segmentation": _factory("background_segmentation"),
     "background_segmentation_cpu": _factory("background_segmentation", "cpu"),
     "background_segmentation_npu": _factory("background_segmentation", "npu"),
@@ -77,6 +65,7 @@ BUILTIN_EFFECTS: dict[str, Callable[[], FrameEffect]] = {
     "eye_contact": _factory("eye_contact"),
     "eye_contact_cpu": _factory("eye_contact", "cpu"),
     "eye_contact_gpu": _factory("eye_contact", "gpu"),
+    "eye_contact_npu": _factory("eye_contact", "npu"),
 }
 
 

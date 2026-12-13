@@ -30,7 +30,7 @@ def _make_app_args(**overrides: object) -> argparse.Namespace:
         "device": "cpu",
         "quality": "fast",
         "variant": "small",
-        "input_size": 140,
+        "input_size": None,
         "mirror": False,
         "in_size": (160, 120),
         "fps": 30.0,
@@ -165,16 +165,15 @@ class TuiTests(unittest.TestCase):
     def test_async_effect_lag_telemetry_tracks_frame_and_time_delay(self) -> None:
         frame = np.full((120, 160, 3), 120, dtype=np.uint8)
 
-        blur = create_effect(
-            "portrait_blur",
+        bg_seg = create_effect(
+            "background_segmentation",
             device="cpu",
-            variant="small",
-            input_size=140,
+            max_size=160,
             use_real_weights=False,
-            async_depth=True,
-            depth_interval_s=0.25,
+            async_matte=True,
+            matte_interval_s=0.25,
         )
-        ctrl = LiveControllerEffect(blur)
+        ctrl = LiveControllerEffect(bg_seg)
         ctrl.setup(160, 120, 30.0)
         try:
             # Frame 1 seeds depth synchronously (lag_frames == 0); rapid follow-up frames reuse older depth.
@@ -239,7 +238,7 @@ class TuiTests(unittest.TestCase):
         self.assertEqual(app._quality_level, 0)
         self.assertEqual(app._in_size, (1280, 720))
         self.assertTrue(app._show_light_ball)
-        self.assertGreater(app._light_pos[0], 1.15)
+        self.assertGreater(app._light_pos[0], 0.40)
         self.assertAlmostEqual(app._blur_strength, 0.7, places=2)
         self.assertIsNotNone(app._controller)
         self.assertIn("video_lag=", banner_txt)
@@ -261,7 +260,7 @@ class TuiTests(unittest.TestCase):
 
             dev = "npu" if probe_npu().available else "cpu"
             args = _make_app_args(
-                effect="aesthetic_light",
+                effect="background_segmentation",
                 device=dev,
                 image=str(in_p),
                 sync=False,
@@ -271,13 +270,16 @@ class TuiTests(unittest.TestCase):
             async def _drive() -> tuple[StudioEffectsApp, str]:
                 app = StudioEffectsApp(args)
                 async with app.run_test(size=(140, 48)) as pilot:
-                    await pilot.pause(1.2)
+                    for _ in range(40):
+                        await pilot.pause(0.2)
+                        if app._controller is not None:
+                            break
                     banner = str(app.query_one("#stats_banner").render())
                 return app, banner
 
             app, banner_txt = asyncio.run(_drive())
             self.assertIsNotNone(app._controller)
-            self.assertIn(f"aesthetic_light:{dev}", banner_txt)
+            self.assertIn(f"background_segmentation:{dev}", banner_txt)
             self.assertIn("Effect lag vs video:", banner_txt)
 
     def test_tui_selects_background_segmentation_auto_framing_and_controls(self) -> None:
@@ -287,7 +289,7 @@ class TuiTests(unittest.TestCase):
             app = StudioEffectsApp(args)
             async with app.run_test(size=(140, 48)) as pilot:
                 await pilot.pause(0.3)
-                await pilot.press("6")
+                await pilot.press("3")
                 await pilot.pause(0.1)
                 app.query_one("#bg_color").scroll_visible(animate=False)
                 await pilot.pause(0.05)

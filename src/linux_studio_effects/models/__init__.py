@@ -1,5 +1,5 @@
-"""Neural network model implementations for LinuxStudioEffects."""
+"""AI models for LinuxStudioEffects."""
 
-from . import modnet, video_depth_anything
+from . import eye_contact, modnet
 
-__all__ = ["modnet", "video_depth_anything"]
+__all__ = ["eye_contact", "modnet"]

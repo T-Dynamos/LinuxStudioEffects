@@ -23,6 +23,7 @@ class EyeRegion:
     iris_x: float
     iris_y: float
     openness: float
+    iris_r: float = 0.0
 
 
 @dataclass(frozen=True)

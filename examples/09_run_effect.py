@@ -166,9 +166,9 @@ def main() -> int:
     parser.add_argument("--quality", choices=("fast", "balanced", "high"), default="balanced", help="Portrait blur quality preset")
     parser.add_argument("--variant", choices=("small", "base", "large"), help="Override depth model variant")
     parser.add_argument("--input-size", type=int, help="Override depth model input size (multiple of 14)")
-    parser.add_argument("--real-weights", action="store_true", help="Load real model weights (default for live portrait_blur)")
-    parser.add_argument("--synthetic-weights", action="store_true", help="Force synthetic weights even for live portrait_blur")
-    parser.add_argument("--async-depth", action="store_true", help="Run depth inference asynchronously (default for live portrait_blur)")
+    parser.add_argument("--real-weights", action="store_true", help="Load real model weights")
+    parser.add_argument("--synthetic-weights", action="store_true", help="Force synthetic weights")
+    parser.add_argument("--async-depth", action="store_true", help="Run model inference asynchronously")
     parser.add_argument("--sync-depth", action="store_true", help="Run depth inference synchronously on every frame")
     parser.add_argument("--blur-strength", type=float, default=1.0, help="Portrait blur strength in [0, 1] (default: 1.0)")
     parser.add_argument("--dof-range", type=float, default=0.25, help="Sharp foreground depth range (default: 0.25)")
@@ -225,50 +225,7 @@ def main() -> int:
         parser.error("Input and output resolutions must match; set --in-size and --out-size to the same WxH")
 
     model_options: dict[str, object] = {}
-    if args.effect in ("portrait_blur", "portrait_light", "aesthetic_light"):
-        if args.input_size is not None and (args.input_size <= 0 or args.input_size % 14):
-            parser.error(f"--input-size must be a positive multiple of 14 for {args.effect}")
-        use_real = False if args.synthetic_weights else (args.real_weights or not args.frames)
-        use_async = False if args.sync_depth else (args.async_depth or not args.frames)
-        if args.effect == "portrait_blur":
-            model_options = {
-                "quality": args.quality,
-                "use_real_weights": use_real,
-                "async_depth": use_async,
-                "blur_strength": args.blur_strength,
-                "dof_range": args.dof_range,
-                "falloff": args.falloff,
-                "focus_mode": args.focus_mode,
-                "focus_depth": args.focus_depth,
-                "mask_gamma": args.mask_gamma,
-            }
-        elif args.effect == "portrait_light":
-            model_options = {
-                "quality": args.quality,
-                "use_real_weights": use_real,
-                "async_depth": use_async,
-            }
-            if args.light_pos is not None:
-                model_options["light_pos"] = args.light_pos
-            if args.light_intensity is not None:
-                model_options["intensity"] = args.light_intensity
-        else:
-            model_options = {
-                "quality": args.quality,
-                "use_real_weights": use_real,
-                "async_depth": use_async,
-                "source": args.light_source,
-                "color_preset": args.light_color_preset,
-            }
-            if args.light_pos is not None:
-                model_options["light_pos"] = args.light_pos
-            if args.light_intensity is not None:
-                model_options["intensity"] = args.light_intensity
-        if args.variant is not None:
-            model_options["variant"] = args.variant
-        if args.input_size is not None:
-            model_options["input_size"] = args.input_size
-    elif args.effect in ("background_segmentation", "automatic_framing"):
+    if args.effect in ("background_segmentation", "automatic_framing"):
         use_real = False if args.synthetic_weights else (args.real_weights or not args.frames)
         use_async = False if args.sync_depth else (args.async_depth or not args.frames)
         if args.effect == "background_segmentation":

@@ -23,7 +23,6 @@ from textual.containers import Horizontal, VerticalScroll
 from textual.widgets import Button, Footer, Header, Input, RadioButton, RadioSet, RichLog, Static, Switch
 
 from .npu import probe_npu
-from .video.effects.aesthetic_light.cpu import LIGHT_SOURCE_PRESETS
 from .video.effects.aesthetic_lut.cpu import BUILTIN_LUT_PRESETS
 from .video import (
     ComputeDevice,
@@ -189,13 +188,10 @@ def _ensure_loopback_device(
     )
 
 _EFFECT_CHOICES = (
-    "portrait_blur",
-    "aesthetic_light",
-    "aesthetic_lut",
-    "portrait_light",
-    "background_segmentation",
     "background_segmentation_auto_framing",
+    "background_segmentation",
     "automatic_framing",
+    "aesthetic_lut",
     "eye_contact",
     "mirror",
     "passthrough",
@@ -522,15 +518,11 @@ class StudioEffectsApp(App[None]):
     BINDINGS = [
         Binding("q", "quit", "Quit"),
         Binding("m", "toggle_mirror", "Mirror"),
-        Binding("l", "toggle_light_ball", "LightBall"),
-        Binding("1", "select_effect('portrait_blur')", "Blur"),
-        Binding("2", "select_effect('aesthetic_light')", "Aesthetic"),
-        Binding("3", "select_effect('portrait_light')", "PortraitLight"),
-        Binding("4", "select_effect('background_segmentation')", "BGSeg"),
-        Binding("5", "select_effect('automatic_framing')", "Framing"),
-        Binding("6", "select_effect('background_segmentation_auto_framing')", "BG+Frame"),
-        Binding("7", "select_effect('aesthetic_lut')", "LUT"),
-        Binding("8", "select_effect('eye_contact')", "Eye"),
+        Binding("1", "select_effect('background_segmentation')", "BGSeg"),
+        Binding("2", "select_effect('automatic_framing')", "Framing"),
+        Binding("3", "select_effect('background_segmentation_auto_framing')", "BG+Frame"),
+        Binding("4", "select_effect('aesthetic_lut')", "LUT"),
+        Binding("5", "select_effect('eye_contact')", "Eye"),
     ]
 
     def __init__(self, args: argparse.Namespace) -> None:
@@ -545,7 +537,7 @@ class StudioEffectsApp(App[None]):
         self._in_size: tuple[int, int] = (int(args.in_size[0]), int(args.in_size[1]))
         self._mirror: bool = bool(args.mirror)
         self._light_source: str = getattr(args, "light_source", "left")
-        self._light_pos: tuple[float, float, float] = LIGHT_SOURCE_PRESETS.get(self._light_source, (0.35, 0.25, 1.15))
+        self._light_pos: tuple[float, float, float] = (0.35, 0.25, 1.15)
         self._show_light_ball: bool = False
         self._color_preset: str = getattr(args, "light_color_preset", "warm_white")
         self._intensity: float = float(args.light_intensity) if args.light_intensity is not None else 2.25
@@ -666,36 +658,7 @@ class StudioEffectsApp(App[None]):
         use_async = not self.args.sync
         opts: dict[str, Any] = {}
         eff = self._effect_name
-        if eff in ("portrait_blur", "portrait_light", "aesthetic_light"):
-            _, _, _, vda_sz = _QUALITY_LEVELS[self._quality_level]
-            opts.update(
-                quality=self._quality,
-                variant=getattr(self.args, "variant", None),
-                input_size=self._model_size if self._model_size is not None else vda_sz,
-                use_real_weights=use_real,
-                local_files_only=self.args.local_only,
-                async_depth=use_async,
-                depth_interval_s=self.args.interval,
-            )
-            if eff == "portrait_blur":
-                opts.update(blur_strength=min(1.0, self._blur_strength), dof_range=self._dof_range)
-                if self._device in ("auto", "npu") and self.args.cpu_composite:
-                    opts["use_npu_composite"] = False
-            elif eff == "portrait_light":
-                opts.update(
-                    intensity=self._intensity,
-                    light_pos=self._light_pos,
-                    show_light_ball=self._show_light_ball,
-                )
-            else:
-                opts.update(
-                    source=self._light_source,
-                    light_pos=self._light_pos,
-                    color_preset=self._color_preset,
-                    intensity=self._intensity,
-                    show_light_ball=self._show_light_ball,
-                )
-        elif eff in ("background_segmentation", "automatic_framing", "background_segmentation_auto_framing"):
+        if eff in ("background_segmentation", "automatic_framing", "background_segmentation_auto_framing"):
             _, _, modnet_sz, _ = _QUALITY_LEVELS[self._quality_level]
             opts.update(
                 quality=self._quality,
@@ -1005,32 +968,15 @@ class StudioEffectsApp(App[None]):
             return
         if bid.startswith("src_"):
             self._light_source = bid.removeprefix("src_")
-            if self._light_source in LIGHT_SOURCE_PRESETS:
-                self._light_pos = LIGHT_SOURCE_PRESETS[self._light_source]
-                pads = self.query("#light_pad")
-                if pads:
-                    pads.first(LightBallPad).set_state(self._light_pos, self._show_light_ball)
-            if self._controller and self._effect_name == "aesthetic_light":
-                self._controller.update_params(source=self._light_source)
-                self._log(f"Light source -> {self._light_source}")
         elif bid.startswith("col_"):
             self._color_preset = bid.removeprefix("col_")
-            if self._controller and self._effect_name == "aesthetic_light":
-                self._controller.update_params(color_preset=self._color_preset)
-                self._log(f"Light color -> {self._color_preset}")
         elif bid in ("int_dec", "int_inc"):
             self._intensity = round(max(0.2, min(4.0, self._intensity + (-0.2 if bid == "int_dec" else 0.2))), 2)
-            if self._controller and self._effect_name in ("aesthetic_light", "portrait_light"):
-                self._controller.update_params(intensity=self._intensity)
         elif bid in ("blur_dec", "blur_inc"):
             max_blur = 2.0 if self._effect_name in ("background_segmentation", "background_segmentation_auto_framing") else 1.0
             self._blur_strength = round(max(0.0, min(max_blur, self._blur_strength + (-0.1 if bid == "blur_dec" else 0.1))), 2)
-            if self._controller and self._effect_name in ("portrait_blur", "background_segmentation", "background_segmentation_auto_framing"):
+            if self._controller and self._effect_name in ("background_segmentation", "background_segmentation_auto_framing"):
                 self._controller.update_params(blur_strength=self._blur_strength)
-        elif bid in ("dof_dec", "dof_inc"):
-            self._dof_range = round(max(0.05, min(0.8, self._dof_range + (-0.05 if bid == "dof_dec" else 0.05))), 2)
-            if self._controller and self._effect_name == "portrait_blur":
-                self._controller.update_params(dof_range=self._dof_range)
         elif bid.startswith("bg_"):
             self._bg_mode = bid.removeprefix("bg_")
             if self._controller and self._effect_name in ("background_segmentation", "background_segmentation_auto_framing"):

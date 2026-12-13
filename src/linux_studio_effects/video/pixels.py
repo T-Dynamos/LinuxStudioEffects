@@ -80,7 +80,7 @@ def pack_yuv422(y: np.ndarray, u: np.ndarray, v: np.ndarray, pixel_format: str) 
 
 def yuv422_to_channels(frame: np.ndarray, pixel_format: str) -> np.ndarray:
     """Expose Y, U, V planes at luma resolution for channel-wise spatial effects."""
-    from ..models.video_depth_anything.host_ops import yuv422_to_channels_u8_fast
+    from .host_ops import yuv422_to_channels_u8_fast
 
     fmt = pixel_format.upper()
     if fmt not in PACKED_YUV422_FORMATS:
@@ -101,7 +101,7 @@ def channels_to_yuv422(frame: np.ndarray, pixel_format: str) -> np.ndarray:
     """Repack Y/U/V channels, averaging each horizontal chroma pair."""
     if frame.ndim != 3 or frame.shape[2] != 3:
         raise ValueError(f"Expected full-resolution YUV channels, got {frame.shape}")
-    from ..models.video_depth_anything.host_ops import channels_to_yuv422_u8_fast
+    from .host_ops import channels_to_yuv422_u8_fast
 
     fmt = pixel_format.upper()
     if fmt not in PACKED_YUV422_FORMATS:

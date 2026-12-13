@@ -15,7 +15,9 @@ from .weights import ConvLayerWeights, InvertedResidualWeights, ModnetWeights
 
 def _sigmoid(x: np.ndarray) -> np.ndarray:
     x_clip = np.clip(x, -40.0, 40.0, dtype=np.float32)
-    return (np.float32(1.0) / (np.float32(1.0) + np.exp(-x_clip))).astype(np.float32, copy=False)
+    return (np.float32(1.0) / (np.float32(1.0) + np.exp(-x_clip))).astype(
+        np.float32, copy=False
+    )
 
 
 @dataclass(frozen=True)
@@ -31,12 +33,16 @@ class SegmentationResult:
 class ModnetModel:
     """Real-time MODNet portrait alpha matting inference engine."""
 
-    def __init__(self, config: ModnetConfig, weights: ModnetWeights, *, backend: str = "cpu") -> None:
+    def __init__(
+        self, config: ModnetConfig, weights: ModnetWeights, *, backend: str = "cpu"
+    ) -> None:
         self.config = config
         self.weights = weights
         self.backend = backend.lower().strip()
         if self.backend not in ("cpu", "npu", "gpu"):
-            raise ValueError(f"Unsupported backend {backend!r}; expected 'cpu', 'npu', or 'gpu'")
+            raise ValueError(
+                f"Unsupported backend {backend!r}; expected 'cpu', 'npu', or 'gpu'"
+            )
 
         self._npu_engine: Any = None
         self._ncnn_gpu: Any = None
@@ -48,12 +54,16 @@ class ModnetModel:
                 from .ncnn_gpu import NcnnModnetRunner
 
                 if ncnn.get_gpu_count() <= 0:
-                    raise DeviceUnavailableError("MODNet GPU backend requires ncnn with a Vulkan GPU")
+                    raise DeviceUnavailableError(
+                        "MODNet GPU backend requires ncnn with a Vulkan GPU"
+                    )
                 self._ncnn_gpu = NcnnModnetRunner(config, weights)
             except DeviceUnavailableError:
                 raise
             except Exception as exc:
-                raise DeviceUnavailableError("MODNet GPU backend requires ncnn with a Vulkan GPU") from exc
+                raise DeviceUnavailableError(
+                    "MODNet GPU backend requires ncnn with a Vulkan GPU"
+                ) from exc
         elif self.backend == "npu":
             from ...video.effects.base import DeviceUnavailableError
 
@@ -64,7 +74,9 @@ class ModnetModel:
             except DeviceUnavailableError:
                 raise
             except Exception as exc:
-                raise DeviceUnavailableError("MODNet NPU backend requires AMD RyzenAI NPU1 and XRT") from exc
+                raise DeviceUnavailableError(
+                    "MODNet NPU backend requires AMD RyzenAI NPU1 and XRT"
+                ) from exc
 
     def _conv(self, x: np.ndarray, cw: ConvLayerWeights) -> np.ndarray:
 
@@ -113,7 +125,9 @@ class ModnetModel:
         h, w, _ = rgb.shape
         th, tw = self.config.resolve_input_hw(h, w)
         small = host_ops.resize_hwc_u8(rgb, th, tw) if (h != th or w != tw) else rgb
-        x = ((small.astype(np.float32) * np.float32(1.0 / 127.5)) - np.float32(1.0)).transpose(2, 0, 1)[None, :, :, :]
+        x = (
+            (small.astype(np.float32) * np.float32(1.0 / 127.5)) - np.float32(1.0)
+        ).transpose(2, 0, 1)[None, :, :, :]
         return np.ascontiguousarray(x, dtype=np.float32)
 
     def infer(self, rgb: np.ndarray) -> SegmentationResult:
@@ -132,7 +146,9 @@ class ModnetModel:
                 decoder_ms=0.0,
             )
         if self._ncnn_gpu is not None:
-            infer_fn = getattr(self._ncnn_gpu, "infer_nchw", None) or getattr(self._ncnn_gpu, "infer")
+            infer_fn = getattr(self._ncnn_gpu, "infer_nchw", None) or getattr(
+                self._ncnn_gpu, "infer"
+            )
             alpha = infer_fn(img)
             t_end = time.perf_counter()
             total_ms = (t_end - t0) * 1000.0
@@ -161,7 +177,9 @@ class ModnetModel:
 
         # LRBranch (semantic branch, inference=True skips conv_lr)
         se = np.mean(enc32x, axis=(2, 3), keepdims=False)  # (1, 1280)
-        se_w = _sigmoid(np.maximum(se @ w.se_fc1_t, np.float32(0.0)) @ w.se_fc2_t).reshape(1, -1, 1, 1)
+        se_w = _sigmoid(
+            np.maximum(se @ w.se_fc1_t, np.float32(0.0)) @ w.se_fc2_t
+        ).reshape(1, -1, 1, 1)
         enc32x = enc32x * se_w
 
         lr16x = host_ops.bilinear_resize_align_false(enc32x, th // 16, tw // 16)

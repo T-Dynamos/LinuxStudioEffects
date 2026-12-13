@@ -4,15 +4,15 @@ Real-time camera AI effects for Linux, accelerated on **AMD Ryzen AI NPUs** via 
 
 ## Effects
 
-- `portrait_blur`: depth-aware bokeh blur (Video Depth Anything, `cpu` / `gpu` / `npu`)
-- `portrait_light`: 3D virtual key-light & exposure balancing with movable light ball (`cpu` / `gpu` / `npu`)
-- `aesthetic_light`: warm-white side/split key light & cool shadow fill with movable light ball (`cpu` / `gpu` / `npu`)
 - `background_segmentation`: MODNet portrait matting for blur, image, color, or matte output (`cpu` / `gpu` / `npu`)
+- `background_segmentation_auto_framing`: MODNet portrait matting + auto framing (`cpu` / `gpu` / `npu`)
 - `automatic_framing`: MODNet portrait tracking with smooth pan, crop, and zoom (`cpu` / `gpu` / `npu`)
+- `eye_contact`: MediaPipe BlazeFace + IrisLandmark whole-eye gaze redirection (`cpu` / `gpu` / `npu`)
+- `aesthetic_lut`: 3D `.cube` film LUT color grading (`cpu`)
 
 All compositing effects render through an offscreen Kivy FBO / GLSL shader pipeline (`gpu` inference uses `ncnn` Vulkan on AMD Radeon 780M).
 
-For NPU offload details, see [MODNet NPU Offload](src/linux_studio_effects/video/models/modnet/NPU_OFFLOAD.md) and [Video Depth Anything NPU Offload](src/linux_studio_effects/video/models/video_depth_anything/README.md).
+For NPU offload details, see [MODNet NPU Offload](src/linux_studio_effects/models/modnet/NPU_OFFLOAD.md).
 
 ## Benchmarks
 
@@ -39,13 +39,13 @@ Pass `--xrt-bundle PATH_OR_URL` if your XRT tarball is not at the default path.
 
 ### 2. Launch Studio TUI (`lse-ui`)
 
-Streams your webcam to `v4l2loopback` (`/dev/video4`) with live effect/backend/quality/resolution controls, interactive movable Light Ball, and FPS/latency telemetry:
+Streams your webcam to `v4l2loopback` (`/dev/video4`) with live effect/backend/quality/resolution controls and FPS/latency telemetry:
 
 ```bash
 lse-ui
 lse-ui --effect background_segmentation --bg-mode blur --quality fast
 lse-ui --effect automatic_framing --quality balanced
-lse-ui --effect aesthetic_light --light-source right --mirror
+lse-ui --effect eye_contact --device npu --mirror
 ```
 
 ### 3. Tests & NPU Usage
@@ -65,13 +65,9 @@ python3 scripts/npu_usage.py --watch --interval 0.5
 - [ ] Custom AIE2 / AIE2p vectorized C++ kernels for image convolutions, resize/warp, and FFT/DSP
 
 ### Video & Camera Effects
-- [x] **Background Blur & Replacement (`background_segmentation`):** MODNet real-time portrait matting for background blur, virtual image replacement, solid color, or matte output (`cpu`, `npu`)
-- [x] **Portrait Blur (`portrait_blur`):** Smooth depth/edge-aware bokeh background blur via Video Depth Anything (`cpu`, `npu`)
-- [x] **Automatic Framing (`automatic_framing`):** Real-time person/head localization with smooth pan, crop, and zoom tracking (`cpu`, `npu`)
-- [ ] **Eye Contact (Standard):** Subtle gaze redirection toward the camera
-- [ ] **Eye Contact (Teleprompter):** Continuous gaze correction while reading across the screen
-- [x] **Portrait Light (`portrait_light`):** Depth-guided 3D virtual key-light simulation for low-light face illumination and exposure balancing (`cpu`, `npu`)
-- [x] **Aesthetic Light (`aesthetic_light`):** Cinematic directional warm-white side/split key light with configurable source presets and moody contrast (`cpu`, `npu`)
+- [x] **Background Blur & Replacement (`background_segmentation`):** MODNet real-time portrait matting for background blur, virtual image replacement, solid color, or matte output (`cpu`, `gpu`, `npu`)
+- [x] **Automatic Framing (`automatic_framing`):** Real-time person/head localization with smooth pan, crop, and zoom tracking (`cpu`, `gpu`, `npu`)
+- [x] **Eye Contact (`eye_contact`):** Whole-eye + eyelid-aware gaze redirection in Standard & Teleprompter modes (`cpu`, `gpu`, `npu`)
 - [ ] **Creative Filters:** Stylized real-time filters (*Illustrated*, *Animated*, *Watercolor*)
 
 ### Audio Effects

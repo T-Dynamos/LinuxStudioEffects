@@ -17,8 +17,8 @@ class EyeContactConfig:
     max_pitch_deg: float = 22.0
     blink_openness_min: float = 0.22
     gaze_deadzone: float = 0.035
-    default_strength: float = 0.72
-    max_shift_ratio: float = 0.24
+    default_strength: float = 0.85
+    max_shift_ratio: float = 0.36
 
     def __post_init__(self) -> None:
         m = self.mode.lower().strip()
@@ -38,8 +38,8 @@ def get_eye_contact_config(mode: str = "standard", *, input_size: int = 128) -> 
             max_pitch_deg=30.0,
             blink_openness_min=0.20,
             gaze_deadzone=0.015,
-            default_strength=0.90,
-            max_shift_ratio=0.30,
+            default_strength=0.95,
+            max_shift_ratio=0.48,
         )
     if m == "standard":
         return EyeContactConfig(

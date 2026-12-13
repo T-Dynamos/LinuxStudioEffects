@@ -13,7 +13,7 @@ from pathlib import Path
 
 import numpy as np
 
-from ..video_depth_anything import host_ops as vda_host_ops
+from ...video import host_ops as vda_host_ops
 
 _SRC_PATH = Path(__file__).with_name("_modnet_ops.c")
 _REQUIRED_CPU_FLAGS = frozenset({"avx512f", "avx512bw", "avx512vl", "fma"})

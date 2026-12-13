@@ -1,4 +1,4 @@
-"""Real pretrained MediaPipe BlazeFace + Iris landmark pipeline (CPU NumPy & ncnn Vulkan GPU)."""
+"""Real pretrained MediaPipe BlazeFace + Iris landmark pipeline (CPU NumPy, ncnn Vulkan GPU, and AMD NPU1)."""
 
 from __future__ import annotations
 
@@ -36,7 +36,7 @@ def _sigmoid_np(x: np.ndarray) -> np.ndarray:
 
 
 class MediaPipeEyePipeline:
-    """Runs BlazeFace short-range + 2x Iris Landmark on CPU or ncnn Vulkan GPU."""
+    """Runs BlazeFace short-range + 2x Iris Landmark on CPU, ncnn Vulkan GPU, or AMD NPU1."""
 
     def __init__(
         self,
@@ -54,22 +54,42 @@ class MediaPipeEyePipeline:
 
         self._face_gpu: NcnnTfliteRunner | None = None
         self._iris_gpu: NcnnTfliteRunner | None = None
+        self._npu: object | None = None
         if self.backend == "gpu":
             self._face_gpu = NcnnTfliteRunner(self._face_graph, use_fp16=True)
             self._iris_gpu = NcnnTfliteRunner(self._iris_graph, use_fp16=True)
+        elif self.backend == "npu":
+            from ...npu import probe_npu
+            from ...video.effects.base import DeviceUnavailableError
+            from .npu import EyeContactNpuEngine
+
+            status = probe_npu()
+            if not status.available:
+                raise DeviceUnavailableError(status.detail or "AMD NPU is not available")
+            self._npu = EyeContactNpuEngine(self._face_graph, self._iris_graph)
         elif self.backend != "cpu":
             from ...video.effects.base import DeviceUnavailableError
 
             raise DeviceUnavailableError(f"MediaPipeEyePipeline backend {backend!r} is not implemented")
 
     def _run_face(self, x_nhwc: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        outs = self._face_gpu.run(x_nhwc) if self._face_gpu is not None else self._face_graph.run_cpu(x_nhwc)
+        if self._npu is not None:
+            outs = self._npu.run_face(x_nhwc)  # type: ignore[attr-defined]
+        elif self._face_gpu is not None:
+            outs = self._face_gpu.run(x_nhwc)
+        else:
+            outs = self._face_graph.run_cpu(x_nhwc)
         reg = np.asarray(outs[0], dtype=np.float32).reshape(896, 16)
         cls = np.asarray(outs[1], dtype=np.float32).reshape(896)
         return reg, cls
 
     def _run_iris(self, x_nhwc: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        outs = self._iris_gpu.run(x_nhwc) if self._iris_gpu is not None else self._iris_graph.run_cpu(x_nhwc)
+        if self._npu is not None:
+            outs = self._npu.run_iris(x_nhwc)  # type: ignore[attr-defined]
+        elif self._iris_gpu is not None:
+            outs = self._iris_gpu.run(x_nhwc)
+        else:
+            outs = self._iris_graph.run_cpu(x_nhwc)
         eye_lm = np.asarray(outs[0], dtype=np.float32).reshape(71, 3)
         iris_lm = np.asarray(outs[1], dtype=np.float32).reshape(5, 3)
         return eye_lm, iris_lm
@@ -179,15 +199,17 @@ class MediaPipeEyePipeline:
             c_y64 = 0.5 * (min_y + max_y)
             ix64 = float(64.0 - iris_lm[0, 0]) if flip_h else float(iris_lm[0, 0])
             iy64 = float(iris_lm[0, 1])
+            iris_r64 = float(np.mean(np.linalg.norm(iris_lm[1:5, :2] - iris_lm[0, :2], axis=-1)))
 
             return EyeRegion(
                 cx=float(np.clip(x0_n + (c_x64 / 64.0) * side_w_n, 0.0, 1.0)),
                 cy=float(np.clip(y0_n + (c_y64 / 64.0) * side_h_n, 0.0, 1.0)),
-                rx=float(np.clip((ew * 0.55 / 64.0) * side_w_n, 0.01, 0.25)),
-                ry=float(np.clip((max(eh, ew * 0.45) * 0.65 / 64.0) * side_h_n, 0.008, 0.18)),
+                rx=float(np.clip((ew * 0.52 / 64.0) * side_w_n, 0.01, 0.25)),
+                ry=float(np.clip((max(eh * 0.55, ew * 0.24) / 64.0) * side_h_n, 0.008, 0.18)),
                 iris_x=float(np.clip(x0_n + (ix64 / 64.0) * side_w_n, 0.0, 1.0)),
                 iris_y=float(np.clip(y0_n + (iy64 / 64.0) * side_h_n, 0.0, 1.0)),
                 openness=openness,
+                iris_r=float(np.clip((iris_r64 / 64.0) * side_w_n, 0.004, 0.12)),
             )
 
         left_eye = _predict_eye(re_x, re_y, flip_h=False)
@@ -213,6 +235,9 @@ class MediaPipeEyePipeline:
         )
 
     def close(self) -> None:
+        if self._npu is not None:
+            self._npu.close()  # type: ignore[attr-defined]
+            self._npu = None
         if self._face_gpu is not None:
             self._face_gpu.close()
             self._face_gpu = None

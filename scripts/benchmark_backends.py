@@ -20,13 +20,9 @@ from linux_studio_effects.video import is_device_available
 from linux_studio_effects.models.modnet.config import get_modnet_config
 from linux_studio_effects.models.modnet.model import ModnetModel
 from linux_studio_effects.models.modnet.weights import create_synthetic_weights as create_modnet_weights
-from linux_studio_effects.models.video_depth_anything.config import get_video_depth_config
-from linux_studio_effects.models.video_depth_anything.model import VideoDepthAnythingModel
-from linux_studio_effects.models.video_depth_anything.weights import create_synthetic_weights as create_vda_weights
 
 _BACKENDS = ("gpu", "cpu", "npu")
 _MODNET_QUALITIES = (("fast", 160), ("balanced", 256), ("high", 384))
-_VDA_QUALITIES = (("fast", "small", 196), ("balanced", "base", 252), ("high", "base", 336))
 
 
 @dataclass
@@ -60,33 +56,6 @@ def _bench_modnet_models(rgb: np.ndarray, *, warmup: int, iters: int) -> list[Be
                 ups = 1000.0 / med_ms if med_ms > 0 else 0.0
                 rows.append(BenchRow("MODNet", f"{q_name} ({max_size}px)", backend, med_ms, ups))
                 print(f"[Model] MODNet {q_name:8s} ({max_size}px) {backend:3s}: {med_ms:7.2f} ms | {ups:6.1f} updates/s", flush=True)
-            finally:
-                model.close()
-    return rows
-
-
-def _bench_vda_models(rgb: np.ndarray, *, warmup: int, iters: int) -> list[BenchRow]:
-    rows: list[BenchRow] = []
-    for q_name, variant, input_size in _VDA_QUALITIES:
-        cfg = get_video_depth_config(variant, input_size=input_size)
-        weights = create_vda_weights(cfg)
-        for backend in _BACKENDS:
-            if not is_device_available(backend):
-                continue
-            model = VideoDepthAnythingModel(cfg, weights, backend=backend)
-            try:
-                for _ in range(warmup):
-                    model.infer(rgb)
-                times: list[float] = []
-                for _ in range(iters):
-                    t0 = time.perf_counter()
-                    res = model.infer(rgb)
-                    times.append((time.perf_counter() - t0) * 1000.0)
-                    assert np.isfinite(res.depth).all()
-                med_ms = float(np.median(times))
-                ups = 1000.0 / med_ms if med_ms > 0 else 0.0
-                rows.append(BenchRow("VDA", f"{q_name} ({variant}@{input_size})", backend, med_ms, ups))
-                print(f"[Model] VDA    {q_name:8s} ({variant}@{input_size}) {backend:3s}: {med_ms:7.2f} ms | {ups:6.1f} updates/s", flush=True)
             finally:
                 model.close()
     return rows
@@ -139,9 +108,7 @@ def main() -> int:
     rng = np.random.RandomState(42)
     rgb = rng.randint(0, 255, (720, 1280, 3), dtype=np.uint8)
 
-    model_rows = _bench_modnet_models(rgb, warmup=args.warmup, iters=args.iters) + _bench_vda_models(
-        rgb, warmup=args.warmup, iters=args.iters
-    )
+    model_rows = _bench_modnet_models(rgb, warmup=args.warmup, iters=args.iters)
     _plot_results(model_rows, args.out)
     return 0
 

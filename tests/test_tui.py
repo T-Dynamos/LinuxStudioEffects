@@ -331,6 +331,18 @@ class TuiTests(unittest.TestCase):
         self.assertIn("Graph Pipeline", panel_txt)
         self.assertIn("SHARED", panel_txt)
 
+    def test_update_params_skips_unsupported_effect_kwargs(self) -> None:
+        from linux_studio_effects.video.effects.aesthetic_lut.cpu import AestheticLutEffect
+        from linux_studio_effects.video.effects.background_segmentation.cpu import BackgroundSegmentationEffect
+        from linux_studio_effects.video.effects.base import EffectChain
+
+        bg = BackgroundSegmentationEffect()
+        self.assertAlmostEqual(bg.blur_strength, 0.6, places=2)
+        lut = AestheticLutEffect()
+        ctrl = LiveControllerEffect(EffectChain([bg, lut]))
+        ctrl.update_params(blur_strength=0.4)
+        self.assertAlmostEqual(bg.blur_strength, 0.4, places=2)
+
 
 if __name__ == "__main__":
     unittest.main()

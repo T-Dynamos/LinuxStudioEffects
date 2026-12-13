@@ -280,7 +280,7 @@ class KivyOffscreenCompositor:
         fmt: str,
         *,
         mode: str,
-        blur_strength: float = 1.0,
+        blur_strength: float = 0.6,
         blur_passes: tuple[int, int, int] = (3, 6, 12),
         bg_channels: np.ndarray | None = None,
         bg_color: tuple[int, int, int] = (0, 0, 0),

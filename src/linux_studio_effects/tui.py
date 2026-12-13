@@ -261,12 +261,12 @@ class LiveControllerEffect(FrameEffect):
                     continue
                 try:
                     fn(**params)
-                except ValueError:
+                except (TypeError, ValueError):
                     # Chain may contain multiple effects; apply only supported params per effect.
                     for k, v in params.items():
                         try:
                             fn(**{k: v})
-                        except ValueError:
+                        except (TypeError, ValueError):
                             pass
 
     @staticmethod
@@ -1115,7 +1115,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--local-only", action="store_true")
     parser.add_argument("--synthetic-weights", action="store_true")
     parser.add_argument("--real-weights", action="store_true")
-    parser.add_argument("--blur-strength", type=float, default=1.0)
+    parser.add_argument("--blur-strength", type=float, default=0.6)
     parser.add_argument("--dof-range", type=float, default=0.25)
     parser.add_argument("--light-source", default="left")
     parser.add_argument("--light-color-preset", default="warm_white")

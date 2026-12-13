@@ -83,7 +83,7 @@ class BackgroundSegmentationEffect(FrameEffect):
         use_real_weights: bool = True,
         local_files_only: bool = False,
         weights: ModnetWeights | None = None,
-        blur_strength: float = 1.0,
+        blur_strength: float = 0.6,
         blur_passes: tuple[int, int, int] | None = None,
         alpha_gamma: float = 1.0,
         matte_threshold: tuple[float, float] = (0.0, 1.0),

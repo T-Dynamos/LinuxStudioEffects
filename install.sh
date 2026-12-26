@@ -2,6 +2,7 @@
 set -euo pipefail
 
 REPO_URL="${LSE_REPO_URL:-https://github.com/T-Dynamos/LinuxStudioEffects.git}"
+BRANCH="${LSE_BRANCH:-main}"
 INSTALL_ROOT="${LSE_INSTALL_DIR:-/opt/lse}"
 SRC_DIR="${INSTALL_ROOT}/src"
 
@@ -26,13 +27,13 @@ fi
 mkdir -p "${INSTALL_ROOT}"
 
 if [ -d "${SRC_DIR}/.git" ]; then
-    echo "[lse-install] Updating existing source checkout at ${SRC_DIR}..."
-    git -C "${SRC_DIR}" fetch --depth 1 origin main
-    git -C "${SRC_DIR}" reset --hard origin/main
+    echo "[lse-install] Updating existing source checkout (${BRANCH}) at ${SRC_DIR}..."
+    git -C "${SRC_DIR}" fetch --depth 1 origin "${BRANCH}"
+    git -C "${SRC_DIR}" reset --hard "origin/${BRANCH}"
 else
-    echo "[lse-install] Cloning ${REPO_URL} into ${SRC_DIR}..."
+    echo "[lse-install] Cloning ${REPO_URL} (${BRANCH}) into ${SRC_DIR}..."
     rm -rf "${SRC_DIR}"
-    git clone --depth 1 "${REPO_URL}" "${SRC_DIR}"
+    git clone --depth 1 --branch "${BRANCH}" "${REPO_URL}" "${SRC_DIR}"
 fi
 
 exec python3 "${SRC_DIR}/install.py" --install-dir "${INSTALL_ROOT}" "$@"

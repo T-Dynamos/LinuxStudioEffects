@@ -20,11 +20,16 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     env:
-      XDNA_SRC: ${{ runner.temp }}/xdna-driver
       BUNDLE_NAME: ryzen-ai-xrt-npu1-linux-x86_64
-      BUNDLE_ROOT: ${{ runner.temp }}/ryzen-ai-xrt-npu1-linux-x86_64
-      XRT_PREFIX: ${{ runner.temp }}/ryzen-ai-xrt-npu1-linux-x86_64/xrt
     steps:
+      - name: Initialize build paths
+        run: |
+          {
+            echo "XDNA_SRC=${RUNNER_TEMP}/xdna-driver"
+            echo "BUNDLE_ROOT=${RUNNER_TEMP}/${BUNDLE_NAME}"
+            echo "XRT_PREFIX=${RUNNER_TEMP}/${BUNDLE_NAME}/xrt"
+          } >> "$GITHUB_ENV"
+
       - name: Clone AMD XDNA driver and XRT sources
         env:
           XDNA_REF: ${{ inputs.xdna_ref || '31c01f2019e79e13603239478dad8291a27897a5' }}
@@ -151,6 +156,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release upload "${{ github.event.release.tag_name }}" \
+            -R "${{ github.repository }}" \
             "${{ runner.temp }}/ryzen-ai-xrt-npu1-linux-x86_64.tar" \
             "${{ runner.temp }}/ryzen-ai-xrt-npu1-linux-x86_64.tar.sha256" \
             --clobber

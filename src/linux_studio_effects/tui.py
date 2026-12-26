@@ -169,7 +169,25 @@ def _ensure_loopback_device(
             created_path = f"/dev/video{video_nr}"
         cleanup = lambda: subprocess.run([modprobe, "-r", "v4l2loopback"], check=False)
     else:
-        raise RuntimeError(_ROOTLESS_V4L2_HELP)
+        elevator = shutil.which("pkexec") or shutil.which("sudo")
+        if elevator is None:
+            raise RuntimeError(_ROOTLESS_V4L2_HELP)
+        if log_fn is not None:
+            log_fn(f"[yellow]Initializing virtual camera ({target_hint}) via {pathlib.Path(elevator).name}...[/]")
+        nr_opt = f" video_nr={video_nr}" if video_nr >= 0 else ""
+        setup_cmd = (
+            f"modprobe v4l2loopback devices=1{nr_opt} card_label='LinuxStudioEffects Camera' exclusive_caps=1 && "
+            "printf 'KERNEL==\"v4l2loopback\", TAG+=\"uaccess\"\\n"
+            "SUBSYSTEM==\"video4linux\", KERNEL==\"video*\", DRIVERS==\"v4l2loopback\", TAG+=\"uaccess\"\\n' "
+            "> /etc/udev/rules.d/99-v4l2loopback.rules && "
+            "udevadm control --reload-rules && "
+            "(test -e /dev/v4l2loopback && udevadm trigger /dev/v4l2loopback || true)"
+        )
+        res = subprocess.run([elevator, "sh", "-c", setup_cmd], check=False)
+        if res.returncode != 0:
+            raise RuntimeError(f"Virtual camera initialization failed ({res.returncode}).\n{_ROOTLESS_V4L2_HELP}")
+        if video_nr >= 0:
+            created_path = f"/dev/video{video_nr}"
 
     deadline = time.monotonic() + 5.0
     while time.monotonic() < deadline:

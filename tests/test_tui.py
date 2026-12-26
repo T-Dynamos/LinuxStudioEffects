@@ -133,18 +133,34 @@ class TuiTests(unittest.TestCase):
         self.assertEqual(dev, "/dev/video9")
         self.assertIsNone(cleanup)
 
-        # When neither an existing loopback nor user-writable /dev/v4l2loopback exists,
-        # fail fast with instructions instead of invoking sudo inside the TUI.
+        # When neither an existing loopback, writable /dev/v4l2loopback, nor pkexec/sudo exists,
+        # fail fast with manual setup instructions.
         with (
             mock.patch("linux_studio_effects.tui.pick_default_loopback", return_value=None),
             mock.patch("linux_studio_effects.tui.os.geteuid", return_value=1000),
             mock.patch("linux_studio_effects.tui.os.access", return_value=False),
+            mock.patch("linux_studio_effects.tui.shutil.which", return_value=None),
             mock.patch("linux_studio_effects.tui.subprocess.run") as sub_run,
         ):
             with self.assertRaises(RuntimeError) as ctx:
                 _ensure_loopback_device("")
-            self.assertIn("Rootless virtual camera", str(ctx.exception))
+            self.assertIn("v4l2loopback", str(ctx.exception))
             sub_run.assert_not_called()
+
+        # When pkexec is available, auto-initialize v4l2loopback + udev rule via elevation.
+        with (
+            mock.patch("linux_studio_effects.tui.pick_default_loopback", side_effect=[None, existing]),
+            mock.patch("linux_studio_effects.tui.os.geteuid", return_value=1000),
+            mock.patch("linux_studio_effects.tui.os.access", side_effect=lambda p, _m: p == "/dev/video9"),
+            mock.patch("linux_studio_effects.tui.pathlib.Path.exists", side_effect=lambda self=None: str(self) == "/dev/video9"),
+            mock.patch("linux_studio_effects.tui.shutil.which", side_effect=lambda name: "/usr/bin/pkexec" if name == "pkexec" else None),
+            mock.patch("linux_studio_effects.tui.subprocess.run", return_value=mock.Mock(returncode=0)) as sub_run,
+        ):
+            dev2, cleanup2 = _ensure_loopback_device("")
+            self.assertEqual(dev2, "/dev/video9")
+            self.assertIsNone(cleanup2)
+            sub_run.assert_called_once()
+            self.assertEqual(sub_run.call_args.args[0][0], "/usr/bin/pkexec")
 
         # When /dev/v4l2loopback is writable by the user, create without root or subprocesses.
         fake_rm = mock.Mock()

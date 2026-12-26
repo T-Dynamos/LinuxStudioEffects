@@ -52,9 +52,9 @@ curl -fsSL https://raw.githubusercontent.com/T-Dynamos/LinuxStudioEffects/main/i
 The installer lets you choose between two standalone relocatable `/opt/lse` bundles from the [latest GitHub Release](https://github.com/T-Dynamos/LinuxStudioEffects/releases/latest):
 
 - **`lse-npu-linux-x86_64.tar.zst`** (`--npu`) — full AMD Ryzen AI NPU + GPU + CPU runtime (includes bundled Python 3.12, XRT, `mlir_aie`, and `llvm-aie`).
-- **`lse-cpu-gpu-linux-x86_64.tar.zst`** (`--cpu-gpu`) — lightweight GPU + CPU bundle (no NPU runtime; **112.6 MiB** compressed / **403 MiB** unpacked).
+- **`lse-no_npu-linux-x86_64.tar.zst`** (`--no-npu`) — lightweight GPU + CPU bundle (no NPU runtime; **112.6 MiB** compressed / **403 MiB** unpacked).
 
-Native distro packages are also attached to every release for both `npu` and `cpu-gpu` variants:
+Native distro packages are also attached to every release for both `npu` and `no_npu` variants:
 
 - **Debian / Ubuntu:** `linux-studio-effects-<variant>_<ver>_amd64.deb` (`sudo apt install ./linux-studio-effects-*.deb`)
 - **Fedora / RHEL / openSUSE:** `linux-studio-effects-<variant>-<ver>-1.x86_64.rpm` (`sudo dnf install ./linux-studio-effects-*.rpm`)

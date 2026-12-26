@@ -34,9 +34,9 @@ VARIANT="${LSE_VARIANT:-}"
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --npu) VARIANT="npu" ;;
-        --cpu-gpu) VARIANT="cpu-gpu" ;;
+        --no-npu) VARIANT="no_npu" ;;
         *)
-            echo "[lse-install] Unknown option: $1 (supported: --npu, --cpu-gpu)" >&2
+            echo "[lse-install] Unknown option: $1 (supported: --npu, --no-npu)" >&2
             exit 1
             ;;
     esac
@@ -53,8 +53,8 @@ if [ -z "${VARIANT}" ]; then
     if [ -r /dev/tty ]; then
         echo ""
         echo "Choose LinuxStudioEffects bundle (${detect_msg}):"
-        echo "  1) NPU + GPU + CPU  (AMD Ryzen AI NPU via XRT/MLIR-AIE)"
-        echo "  2) CPU + GPU only   (smaller download, no NPU runtime)"
+        echo "  1) npu     (AMD Ryzen AI NPU + GPU + CPU)"
+        echo "  2) no_npu  (CPU + GPU only, smaller download)"
         printf "Selection [%s]: " "${default_choice}"
         read -r answer </dev/tty || answer=""
         answer="${answer:-${default_choice}}"
@@ -63,7 +63,7 @@ if [ -z "${VARIANT}" ]; then
     fi
     case "${answer}" in
         1|npu|NPU) VARIANT="npu" ;;
-        2|cpu-gpu|cpu|gpu|CPU|GPU) VARIANT="cpu-gpu" ;;
+        2|no_npu|no-npu|cpu-gpu|cpu|gpu|CPU|GPU) VARIANT="no_npu" ;;
         *)
             echo "[lse-install] Invalid selection: ${answer}" >&2
             exit 1

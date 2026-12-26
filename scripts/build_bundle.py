@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build standalone relocatable /opt/lse tar.zst bundles (cpu-gpu or npu)."""
+"""Build standalone relocatable /opt/lse tar.zst bundles (npu or no_npu)."""
 
 from __future__ import annotations
 
@@ -282,7 +282,7 @@ def build_bundle(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--variant", choices=("cpu-gpu", "npu", "both"), default="both")
+    parser.add_argument("--variant", choices=("no_npu", "npu", "both"), default="both")
     parser.add_argument("--work-dir", type=pathlib.Path, default=pathlib.Path("/tmp/lse-bundle-work"))
     parser.add_argument("--out-dir", type=pathlib.Path, default=pathlib.Path("dist"))
     parser.add_argument("--python", default=DEFAULT_PYTHON_VERSION)
@@ -291,7 +291,7 @@ def main() -> int:
     args = parser.parse_args()
 
     repo_dir = pathlib.Path(__file__).resolve().parents[1]
-    variants = ("cpu-gpu", "npu") if args.variant == "both" else (args.variant,)
+    variants = ("no_npu", "npu") if args.variant == "both" else (args.variant,)
     for v in variants:
         build_bundle(
             variant=v,

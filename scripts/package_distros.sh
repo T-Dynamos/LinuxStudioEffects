@@ -2,9 +2,9 @@
 set -euo pipefail
 
 # Package a staged standalone /opt/lse directory into .deb, .rpm, and Arch .pkg.tar.zst using nfpm.
-# Usage: scripts/package_distros.sh <variant: cpu-gpu|npu> <version> <stage_lse_dir> <out_dir>
+# Usage: scripts/package_distros.sh <variant: no_npu|npu> <version> <stage_lse_dir> <out_dir>
 
-VARIANT="${1:?variant (cpu-gpu|npu) required}"
+VARIANT="${1:?variant (no_npu|npu) required}"
 VERSION="${2:?version (e.g. 0.1.0) required}"
 STAGE_LSE="${3:?stage lse directory required}"
 OUT_DIR="${4:?output directory required}"
@@ -24,7 +24,7 @@ trap 'rm -f "${CFG}"' EXIT
 
 OTHER_VARIANT="npu"
 if [ "${VARIANT}" = "npu" ]; then
-    OTHER_VARIANT="cpu-gpu"
+    OTHER_VARIANT="no_npu"
 fi
 
 DESC="Real-time camera AI effects for Linux (${VARIANT} standalone bundle)"

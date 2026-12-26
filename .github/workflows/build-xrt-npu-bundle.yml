@@ -1,4 +1,4 @@
-name: Build XRT NPU runtime bundle
+name: Build and release LinuxStudioEffects
 
 on:
   release:
@@ -15,8 +15,8 @@ permissions:
   contents: write
 
 jobs:
-  build-bundle:
-    name: Build from source and package plain tar
+  build-npu-xrt:
+    name: 1. Build XRT NPU runtime bundle
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     env:
@@ -72,7 +72,7 @@ jobs:
           test -f "$plugin_stage/lib/libxrt_driver_xdna.so.2"
           cp -a "$plugin_stage/." "$XRT_PREFIX/"
 
-      - name: Assemble relocatable bundle and plain tar
+      - name: Assemble relocatable XRT bundle
         run: |
           mkdir -p "$BUNDLE_ROOT/LICENSES" "$XRT_PREFIX/lib"
           for elf in "$XRT_PREFIX/bin/unwrapped"/* "$XRT_PREFIX/lib"/*.so*; do
@@ -86,10 +86,6 @@ jobs:
           cp "$XDNA_SRC/xrt/LICENSE" "$BUNDLE_ROOT/LICENSES/XRT-LICENSE"
           cp "$XDNA_SRC/LICENSE.amdnpu" "$BUNDLE_ROOT/LICENSES/AMD-XDNA-PLUGIN-LICENSE"
           cp "$XDNA_SRC/src/vxdna/LICENSE" "$BUNDLE_ROOT/LICENSES/vxdna-LICENSE"
-          boost_copyright="$(find /usr/share/doc -type f -path '*boost*' -name copyright -print -quit 2>/dev/null || true)"
-          if [[ -n "$boost_copyright" ]]; then
-            cp "$boost_copyright" "$BUNDLE_ROOT/LICENSES/Boost-copyright"
-          fi
 
           cat > "$BUNDLE_ROOT/run-xrt-smi" <<'SH'
           #!/usr/bin/env bash
@@ -100,37 +96,6 @@ jobs:
           SH
           chmod 755 "$BUNDLE_ROOT/run-xrt-smi"
 
-          cat > "$BUNDLE_ROOT/README.md" <<'MD'
-          # Source-built XRT + AMD XDNA userspace bundle
-
-          This relocatable x86_64 Linux bundle contains XRT, `xrt-smi`, and the
-          matching AMD XDNA userspace plugin. Extract the plain tar and run:
-
-          ```bash
-          tar -xf ryzen-ai-xrt-npu1-linux-x86_64.tar
-          cd ryzen-ai-xrt-npu1-linux-x86_64
-          ./run-xrt-smi examine
-          ```
-
-          Requires a compatible x86_64 Linux/glibc system, an `amdxdna` kernel
-          driver and firmware suitable for the target kernel/NPU, and access to
-          the NPU device nodes. The kernel module, firmware, ONNX Runtime, model,
-          and MLIR-AIE compiler are not included. Python bindings match the
-          Python version used by the Ubuntu 24.04 build runner.
-          MD
-
-          cat > "$BUNDLE_ROOT/BUILD-METADATA.txt" <<EOF
-          Bundle: $BUNDLE_NAME
-          Target architecture: x86_64
-          Build OS: $(. /etc/os-release && echo "$PRETTY_NAME")
-          Build glibc: $(ldd --version | head -n1)
-          Build compiler: $(c++ --version | head -n1)
-          XRT source commit: $(git -C "$XDNA_SRC/xrt" rev-parse HEAD)
-          XDNA source commit: $(git -C "$XDNA_SRC" rev-parse HEAD)
-          XRT options: -npu -opt -noctest -noinit
-          XDNA options: -release -nokmod
-          EOF
-
           (
             cd "$BUNDLE_ROOT"
             find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS
@@ -140,7 +105,7 @@ jobs:
             -cf "$RUNNER_TEMP/$BUNDLE_NAME.tar" -C "$RUNNER_TEMP" "$BUNDLE_NAME"
           sha256sum "$RUNNER_TEMP/$BUNDLE_NAME.tar" > "$RUNNER_TEMP/$BUNDLE_NAME.tar.sha256"
 
-      - name: Upload plain tar bundle
+      - name: Upload XRT bundle artifact
         uses: actions/upload-artifact@v4
         with:
           name: ryzen-ai-xrt-npu1-linux-x86_64
@@ -150,7 +115,7 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      - name: Upload bundle to GitHub Release
+      - name: Upload XRT bundle to GitHub Release
         if: github.event_name == 'release'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -161,59 +126,26 @@ jobs:
             "${{ runner.temp }}/ryzen-ai-xrt-npu1-linux-x86_64.tar.sha256" \
             --clobber
 
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Install uv, zstd, and nfpm
-        run: |
-          sudo apt-get update && sudo apt-get install -y zstd
-          curl -LsSf https://astral.sh/uv/install.sh | sh
-          echo "${HOME}/.local/bin" >> "$GITHUB_PATH"
-          echo 'deb [trusted=yes] https://repo.goreleaser.com/apt/ /' | sudo tee /etc/apt/sources.list.d/goreleaser.list
-          sudo apt-get update && sudo apt-get install -y nfpm
-
-      - name: Build standalone NPU /opt/lse bundle and distro packages
-        run: |
-          python3 scripts/build_bundle.py \
-            --variant npu \
-            --keep-stage \
-            --work-dir "${RUNNER_TEMP}/lse-work" \
-            --out-dir "${RUNNER_TEMP}/lse-dist" \
-            --xrt-bundle "${RUNNER_TEMP}/ryzen-ai-xrt-npu1-linux-x86_64.tar"
-          TAG="${{ github.event.release.tag_name || '0.1.0' }}"
-          bash scripts/package_distros.sh npu "${TAG}" "${RUNNER_TEMP}/lse-work/stage-npu/lse" "${RUNNER_TEMP}/lse-dist"
-
-      - name: Upload standalone NPU bundle artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: lse-npu-linux-x86_64
-          path: |
-            ${{ runner.temp }}/lse-dist/lse-npu-linux-x86_64.tar.zst
-            ${{ runner.temp }}/lse-dist/lse-npu-linux-x86_64.tar.zst.sha256
-            ${{ runner.temp }}/lse-dist/linux-studio-effects-npu*
-          if-no-files-found: error
-          retention-days: 14
-
-      - name: Upload standalone NPU bundle to GitHub Release
-        if: github.event_name == 'release'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release upload "${{ github.event.release.tag_name }}" \
-            -R "${{ github.repository }}" \
-            "${{ runner.temp }}/lse-dist/lse-npu-linux-x86_64.tar.zst" \
-            "${{ runner.temp }}/lse-dist/lse-npu-linux-x86_64.tar.zst.sha256" \
-            "${{ runner.temp }}"/lse-dist/linux-studio-effects-npu* \
-            --clobber
-
-  build-cpu-gpu-bundle:
-    name: Build standalone CPU/GPU /opt/lse bundle
+  build-packages:
+    name: 2. Build ${{ matrix.variant }} bundle & distro packages
+    needs: build-npu-xrt
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [npu, no_npu]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Download XRT bundle artifact
+        if: matrix.variant == 'npu'
+        uses: actions/download-artifact@v4
+        with:
+          name: ryzen-ai-xrt-npu1-linux-x86_64
+          path: ${{ runner.temp }}/xrt-bundle
+
       - name: Install uv, zstd, and nfpm
         run: |
           sudo apt-get update && sudo apt-get install -y zstd
@@ -222,35 +154,44 @@ jobs:
           echo 'deb [trusted=yes] https://repo.goreleaser.com/apt/ /' | sudo tee /etc/apt/sources.list.d/goreleaser.list
           sudo apt-get update && sudo apt-get install -y nfpm
 
-      - name: Build standalone CPU/GPU /opt/lse bundle and distro packages
+      - name: Build standalone /opt/lse bundle and distro packages
         run: |
+          EXTRA_ARGS=()
+          if [[ "${{ matrix.variant }}" == "npu" ]]; then
+            EXTRA_ARGS=(--xrt-bundle "${RUNNER_TEMP}/xrt-bundle/ryzen-ai-xrt-npu1-linux-x86_64.tar")
+          fi
           python3 scripts/build_bundle.py \
-            --variant cpu-gpu \
+            --variant "${{ matrix.variant }}" \
             --keep-stage \
             --work-dir "${RUNNER_TEMP}/lse-work" \
-            --out-dir "${RUNNER_TEMP}/lse-dist"
+            --out-dir "${RUNNER_TEMP}/lse-dist" \
+            "${EXTRA_ARGS[@]}"
           TAG="${{ github.event.release.tag_name || '0.1.0' }}"
-          bash scripts/package_distros.sh cpu-gpu "${TAG}" "${RUNNER_TEMP}/lse-work/stage-cpu-gpu/lse" "${RUNNER_TEMP}/lse-dist"
+          bash scripts/package_distros.sh \
+            "${{ matrix.variant }}" \
+            "${TAG}" \
+            "${RUNNER_TEMP}/lse-work/stage-${{ matrix.variant }}/lse" \
+            "${RUNNER_TEMP}/lse-dist"
 
-      - name: Upload standalone CPU/GPU bundle artifact
+      - name: Upload package artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: lse-cpu-gpu-linux-x86_64
+          name: lse-${{ matrix.variant }}-linux-x86_64
           path: |
-            ${{ runner.temp }}/lse-dist/lse-cpu-gpu-linux-x86_64.tar.zst
-            ${{ runner.temp }}/lse-dist/lse-cpu-gpu-linux-x86_64.tar.zst.sha256
-            ${{ runner.temp }}/lse-dist/linux-studio-effects-cpu-gpu*
+            ${{ runner.temp }}/lse-dist/lse-${{ matrix.variant }}-linux-x86_64.tar.zst
+            ${{ runner.temp }}/lse-dist/lse-${{ matrix.variant }}-linux-x86_64.tar.zst.sha256
+            ${{ runner.temp }}/lse-dist/linux-studio-effects-${{ matrix.variant }}*
           if-no-files-found: error
           retention-days: 14
 
-      - name: Upload standalone CPU/GPU bundle to GitHub Release
+      - name: Upload packages to GitHub Release
         if: github.event_name == 'release'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release upload "${{ github.event.release.tag_name }}" \
             -R "${{ github.repository }}" \
-            "${{ runner.temp }}/lse-dist/lse-cpu-gpu-linux-x86_64.tar.zst" \
-            "${{ runner.temp }}/lse-dist/lse-cpu-gpu-linux-x86_64.tar.zst.sha256" \
-            "${{ runner.temp }}"/lse-dist/linux-studio-effects-cpu-gpu* \
+            "${{ runner.temp }}/lse-dist/lse-${{ matrix.variant }}-linux-x86_64.tar.zst" \
+            "${{ runner.temp }}/lse-dist/lse-${{ matrix.variant }}-linux-x86_64.tar.zst.sha256" \
+            "${{ runner.temp }}"/lse-dist/linux-studio-effects-${{ matrix.variant }}* \
             --clobber

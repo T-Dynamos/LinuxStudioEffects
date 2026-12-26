@@ -19,6 +19,8 @@ import pyxrt
 @lru_cache(maxsize=1)
 def load_runlist_exec_fn() -> Callable[[Any], None] | None:
     """Compile and load a tiny GIL-releasing xrt::runlist execute+wait helper."""
+    if not hasattr(pyxrt.runlist, "_pybind11_conduit_v1_"):
+        return None
     src_path = Path(__file__).resolve().parent / "kernels" / "xrt_runlist_exec.cc"
     gxx = shutil.which("g++")
     if not src_path.is_file() or gxx is None:

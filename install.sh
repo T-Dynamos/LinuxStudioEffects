@@ -12,17 +12,12 @@ if [ "${EUID}" -ne 0 ]; then
     exit 1
 fi
 
-missing=()
-for cmd in curl tar zstd sha256sum; do
-    command -v "${cmd}" >/dev/null 2>&1 || missing+=("${cmd}")
+for cmd in curl; do
+    if ! command -v "${cmd}" >/dev/null 2>&1; then
+        echo "[lse-install] ERROR: '${cmd}' is required." >&2
+        exit 1
+    fi
 done
-if [ "${#missing[@]}" -gt 0 ]; then
-    echo "[lse-install] ERROR: Missing required tool(s): ${missing[*]}" >&2
-    echo "  - Arch Linux:    sudo pacman -S curl tar zstd coreutils" >&2
-    echo "  - Ubuntu/Debian: sudo apt install curl tar zstd coreutils" >&2
-    echo "  - Fedora:        sudo dnf install curl tar zstd coreutils" >&2
-    exit 1
-fi
 
 # Detect AMD NPU (/dev/accel/accel* + amdxdna)
 has_npu=0
@@ -31,12 +26,18 @@ if compgen -G "/dev/accel/accel*" >/dev/null && [ -d /sys/module/amdxdna ]; then
 fi
 
 VARIANT="${LSE_VARIANT:-}"
+PKG_FORMAT="${LSE_FORMAT:-auto}"
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --npu) VARIANT="npu" ;;
         --no-npu) VARIANT="no_npu" ;;
+        --format)
+            shift
+            PKG_FORMAT="${1:-auto}"
+            ;;
+        --format=*) PKG_FORMAT="${1#*=}" ;;
         *)
-            echo "[lse-install] Unknown option: $1 (supported: --npu, --no-npu)" >&2
+            echo "[lse-install] Unknown option: $1 (supported: --npu, --no-npu, --format auto|deb|rpm|arch|tar)" >&2
             exit 1
             ;;
     esac
@@ -71,40 +72,117 @@ if [ -z "${VARIANT}" ]; then
     esac
 fi
 
-ARCHIVE_NAME="lse-${VARIANT}-linux-x86_64.tar.zst"
-ARCHIVE_URL="${BASE_URL}/${ARCHIVE_NAME}"
-SHA_URL="${ARCHIVE_URL}.sha256"
+if [ "${PKG_FORMAT}" = "auto" ]; then
+    if command -v pacman >/dev/null 2>&1; then
+        PKG_FORMAT="arch"
+    elif command -v apt-get >/dev/null 2>&1 && command -v dpkg >/dev/null 2>&1; then
+        PKG_FORMAT="deb"
+    elif command -v dnf >/dev/null 2>&1 || command -v zypper >/dev/null 2>&1 || command -v rpm >/dev/null 2>&1; then
+        PKG_FORMAT="rpm"
+    else
+        PKG_FORMAT="tar"
+    fi
+fi
+
+# Resolve latest release version (without leading 'v') for native package filenames
+VERSION="${LSE_VERSION:-}"
+if [ -z "${VERSION}" ] && [ "${PKG_FORMAT}" != "tar" ]; then
+    latest_url="$(curl -fsSL -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest" || true)"
+    tag="${latest_url##*/}"
+    if [ -n "${tag}" ] && [ "${tag}" != "latest" ]; then
+        VERSION="${tag#v}"
+    fi
+fi
 
 TMP_DIR="$(mktemp -d -t lse-install.XXXXXX)"
 trap 'rm -rf "${TMP_DIR}"' EXIT
 
-echo "[lse-install] Downloading ${ARCHIVE_NAME}..."
-curl -fL --progress-bar --retry 2 -o "${TMP_DIR}/${ARCHIVE_NAME}" "${ARCHIVE_URL}"
-curl -fsSL --retry 2 -o "${TMP_DIR}/${ARCHIVE_NAME}.sha256" "${SHA_URL}"
+install_tar_fallback() {
+    for cmd in tar zstd sha256sum; do
+        if ! command -v "${cmd}" >/dev/null 2>&1; then
+            echo "[lse-install] ERROR: Missing required tool for tar.zst install: ${cmd}" >&2
+            exit 1
+        fi
+    done
 
-echo "[lse-install] Verifying SHA-256 checksum..."
-EXPECTED_SHA="$(awk '{print $1}' "${TMP_DIR}/${ARCHIVE_NAME}.sha256")"
-ACTUAL_SHA="$(sha256sum "${TMP_DIR}/${ARCHIVE_NAME}" | awk '{print $1}')"
-if [ "${EXPECTED_SHA}" != "${ACTUAL_SHA}" ]; then
-    echo "[lse-install] ERROR: Checksum mismatch (got ${ACTUAL_SHA}, expected ${EXPECTED_SHA})" >&2
-    exit 1
-fi
+    local archive_name="lse-${VARIANT}-linux-x86_64.tar.zst"
+    local archive_url="${BASE_URL}/${archive_name}"
+    echo "[lse-install] Downloading standalone bundle ${archive_name}..."
+    curl -fL --progress-bar --retry 2 -o "${TMP_DIR}/${archive_name}" "${archive_url}"
+    curl -fsSL --retry 2 -o "${TMP_DIR}/${archive_name}.sha256" "${archive_url}.sha256"
 
-echo "[lse-install] Unpacking into ${INSTALL_ROOT}..."
-PARENT_DIR="$(dirname "${INSTALL_ROOT}")"
-mkdir -p "${PARENT_DIR}"
-STAGE_DIR="${TMP_DIR}/extract"
-mkdir -p "${STAGE_DIR}"
-tar --zstd -xf "${TMP_DIR}/${ARCHIVE_NAME}" -C "${STAGE_DIR}"
-if [ ! -d "${STAGE_DIR}/lse" ]; then
-    echo "[lse-install] ERROR: Archive missing expected top-level 'lse/' directory" >&2
-    exit 1
-fi
+    echo "[lse-install] Verifying SHA-256 checksum..."
+    local expected_sha actual_sha
+    expected_sha="$(awk '{print $1}' "${TMP_DIR}/${archive_name}.sha256")"
+    actual_sha="$(sha256sum "${TMP_DIR}/${archive_name}" | awk '{print $1}')"
+    if [ "${expected_sha}" != "${actual_sha}" ]; then
+        echo "[lse-install] ERROR: Checksum mismatch (got ${actual_sha}, expected ${expected_sha})" >&2
+        exit 1
+    fi
 
-rm -rf "${INSTALL_ROOT}"
-mv "${STAGE_DIR}/lse" "${INSTALL_ROOT}"
-chmod -R a+rX "${INSTALL_ROOT}"
-ln -sf "${INSTALL_ROOT}/bin/lse" "${LAUNCHER_PATH}"
+    echo "[lse-install] Unpacking into ${INSTALL_ROOT}..."
+    mkdir -p "$(dirname "${INSTALL_ROOT}")" "${TMP_DIR}/extract"
+    tar --zstd -xf "${TMP_DIR}/${archive_name}" -C "${TMP_DIR}/extract"
+    if [ ! -d "${TMP_DIR}/extract/lse" ]; then
+        echo "[lse-install] ERROR: Archive missing expected top-level 'lse/' directory" >&2
+        exit 1
+    fi
+
+    rm -rf "${INSTALL_ROOT}"
+    mv "${TMP_DIR}/extract/lse" "${INSTALL_ROOT}"
+    chmod -R a+rX "${INSTALL_ROOT}"
+    ln -sf "${INSTALL_ROOT}/bin/lse" "${LAUNCHER_PATH}"
+}
+
+installed_via="${PKG_FORMAT}"
+case "${PKG_FORMAT}" in
+    arch)
+        pkg_file="linux-studio-effects-${VARIANT}-${VERSION}-1-x86_64.pkg.tar.zst"
+        if [ -n "${VERSION}" ] && curl -fL --progress-bar --retry 2 -o "${TMP_DIR}/${pkg_file}" "${BASE_URL}/${pkg_file}"; then
+            echo "[lse-install] Installing Arch package (${pkg_file})..."
+            pacman -U --noconfirm "${TMP_DIR}/${pkg_file}"
+        else
+            echo "[lse-install] Arch package unavailable; falling back to standalone .tar.zst..."
+            installed_via="tar"
+            install_tar_fallback
+        fi
+        ;;
+    deb)
+        pkg_file="linux-studio-effects-${VARIANT}_${VERSION}_amd64.deb"
+        if [ -n "${VERSION}" ] && curl -fL --progress-bar --retry 2 -o "${TMP_DIR}/${pkg_file}" "${BASE_URL}/${pkg_file}"; then
+            echo "[lse-install] Installing Debian/Ubuntu package (${pkg_file})..."
+            apt-get install -y "${TMP_DIR}/${pkg_file}"
+        else
+            echo "[lse-install] .deb package unavailable; falling back to standalone .tar.zst..."
+            installed_via="tar"
+            install_tar_fallback
+        fi
+        ;;
+    rpm)
+        pkg_file="linux-studio-effects-${VARIANT}-${VERSION}-1.x86_64.rpm"
+        if [ -n "${VERSION}" ] && curl -fL --progress-bar --retry 2 -o "${TMP_DIR}/${pkg_file}" "${BASE_URL}/${pkg_file}"; then
+            echo "[lse-install] Installing RPM package (${pkg_file})..."
+            if command -v dnf >/dev/null 2>&1; then
+                dnf install -y "${TMP_DIR}/${pkg_file}"
+            elif command -v zypper >/dev/null 2>&1; then
+                zypper --non-interactive install --allow-unsigned-rpm "${TMP_DIR}/${pkg_file}"
+            else
+                rpm -Uvh --replacepkgs "${TMP_DIR}/${pkg_file}"
+            fi
+        else
+            echo "[lse-install] .rpm package unavailable; falling back to standalone .tar.zst..."
+            installed_via="tar"
+            install_tar_fallback
+        fi
+        ;;
+    tar)
+        install_tar_fallback
+        ;;
+    *)
+        echo "[lse-install] ERROR: Unsupported format '${PKG_FORMAT}' (use: auto, deb, rpm, arch, tar)" >&2
+        exit 1
+        ;;
+esac
 
 if [ "${VARIANT}" = "npu" ] && [ ! -f /etc/udev/rules.d/99-amdxdna.rules ]; then
     echo 'SUBSYSTEM=="accel", KERNEL=="accel*", GROUP="render", MODE="0660"' > /etc/udev/rules.d/99-amdxdna.rules
@@ -116,6 +194,5 @@ if [ "${VARIANT}" = "npu" ] && [ ! -f /etc/udev/rules.d/99-amdxdna.rules ]; then
 fi
 
 echo ""
-echo "[lse-install] Installed LinuxStudioEffects (${VARIANT}) to ${INSTALL_ROOT}"
-echo "[lse-install] Launcher: ${LAUNCHER_PATH}"
+echo "[lse-install] Installed LinuxStudioEffects (${VARIANT}, via ${installed_via})"
 echo "[lse-install] Run anytime with: lse"

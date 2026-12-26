@@ -22,6 +22,11 @@ fi
 CFG="$(mktemp -t lse-nfpm.XXXXXX.yaml)"
 trap 'rm -f "${CFG}"' EXIT
 
+OTHER_VARIANT="npu"
+if [ "${VARIANT}" = "npu" ]; then
+    OTHER_VARIANT="cpu-gpu"
+fi
+
 DESC="Real-time camera AI effects for Linux (${VARIANT} standalone bundle)"
 cat > "${CFG}" <<EOF
 name: "linux-studio-effects-${VARIANT}"
@@ -41,11 +46,9 @@ contents:
     dst: "/usr/bin/lse"
     type: symlink
 replaces:
-  - linux-studio-effects-cpu-gpu
-  - linux-studio-effects-npu
+  - linux-studio-effects-${OTHER_VARIANT}
 conflicts:
-  - linux-studio-effects-cpu-gpu
-  - linux-studio-effects-npu
+  - linux-studio-effects-${OTHER_VARIANT}
 EOF
 
 for fmt in deb rpm archlinux; do

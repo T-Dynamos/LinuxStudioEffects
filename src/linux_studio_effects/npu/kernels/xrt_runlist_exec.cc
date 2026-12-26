@@ -5,6 +5,7 @@
 #include <xrt/experimental/xrt_kernel.h>
 
 static const char *const _ABI_IDS[] = {
+    "_gcc_libstdcpp_cxxabi1018",
     "system_libstdcpp_gxx_abi_1xxx_use_cxx11_abi_1",
     "system_libstdcpp_gxx_abi_1xxx_use_cxx11_abi_0",
 };

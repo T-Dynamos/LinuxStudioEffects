@@ -160,3 +160,97 @@ jobs:
             "${{ runner.temp }}/ryzen-ai-xrt-npu1-linux-x86_64.tar" \
             "${{ runner.temp }}/ryzen-ai-xrt-npu1-linux-x86_64.tar.sha256" \
             --clobber
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv, zstd, and nfpm
+        run: |
+          sudo apt-get update && sudo apt-get install -y zstd
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          echo "${HOME}/.local/bin" >> "$GITHUB_PATH"
+          echo 'deb [trusted=yes] https://repo.goreleaser.com/apt/ /' | sudo tee /etc/apt/sources.list.d/goreleaser.list
+          sudo apt-get update && sudo apt-get install -y nfpm
+
+      - name: Build standalone NPU /opt/lse bundle and distro packages
+        run: |
+          python3 scripts/build_bundle.py \
+            --variant npu \
+            --keep-stage \
+            --work-dir "${RUNNER_TEMP}/lse-work" \
+            --out-dir "${RUNNER_TEMP}/lse-dist" \
+            --xrt-bundle "${RUNNER_TEMP}/ryzen-ai-xrt-npu1-linux-x86_64.tar"
+          TAG="${{ github.event.release.tag_name || '0.1.0' }}"
+          bash scripts/package_distros.sh npu "${TAG}" "${RUNNER_TEMP}/lse-work/stage-npu/lse" "${RUNNER_TEMP}/lse-dist"
+
+      - name: Upload standalone NPU bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: lse-npu-linux-x86_64
+          path: |
+            ${{ runner.temp }}/lse-dist/lse-npu-linux-x86_64.tar.zst
+            ${{ runner.temp }}/lse-dist/lse-npu-linux-x86_64.tar.zst.sha256
+            ${{ runner.temp }}/lse-dist/linux-studio-effects-npu*
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload standalone NPU bundle to GitHub Release
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "${{ github.event.release.tag_name }}" \
+            -R "${{ github.repository }}" \
+            "${{ runner.temp }}/lse-dist/lse-npu-linux-x86_64.tar.zst" \
+            "${{ runner.temp }}/lse-dist/lse-npu-linux-x86_64.tar.zst.sha256" \
+            "${{ runner.temp }}"/lse-dist/linux-studio-effects-npu* \
+            --clobber
+
+  build-cpu-gpu-bundle:
+    name: Build standalone CPU/GPU /opt/lse bundle
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv, zstd, and nfpm
+        run: |
+          sudo apt-get update && sudo apt-get install -y zstd
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          echo "${HOME}/.local/bin" >> "$GITHUB_PATH"
+          echo 'deb [trusted=yes] https://repo.goreleaser.com/apt/ /' | sudo tee /etc/apt/sources.list.d/goreleaser.list
+          sudo apt-get update && sudo apt-get install -y nfpm
+
+      - name: Build standalone CPU/GPU /opt/lse bundle and distro packages
+        run: |
+          python3 scripts/build_bundle.py \
+            --variant cpu-gpu \
+            --keep-stage \
+            --work-dir "${RUNNER_TEMP}/lse-work" \
+            --out-dir "${RUNNER_TEMP}/lse-dist"
+          TAG="${{ github.event.release.tag_name || '0.1.0' }}"
+          bash scripts/package_distros.sh cpu-gpu "${TAG}" "${RUNNER_TEMP}/lse-work/stage-cpu-gpu/lse" "${RUNNER_TEMP}/lse-dist"
+
+      - name: Upload standalone CPU/GPU bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: lse-cpu-gpu-linux-x86_64
+          path: |
+            ${{ runner.temp }}/lse-dist/lse-cpu-gpu-linux-x86_64.tar.zst
+            ${{ runner.temp }}/lse-dist/lse-cpu-gpu-linux-x86_64.tar.zst.sha256
+            ${{ runner.temp }}/lse-dist/linux-studio-effects-cpu-gpu*
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload standalone CPU/GPU bundle to GitHub Release
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "${{ github.event.release.tag_name }}" \
+            -R "${{ github.repository }}" \
+            "${{ runner.temp }}/lse-dist/lse-cpu-gpu-linux-x86_64.tar.zst" \
+            "${{ runner.temp }}/lse-dist/lse-cpu-gpu-linux-x86_64.tar.zst.sha256" \
+            "${{ runner.temp }}"/lse-dist/linux-studio-effects-cpu-gpu* \
+            --clobber

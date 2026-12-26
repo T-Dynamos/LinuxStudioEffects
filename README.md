@@ -43,19 +43,24 @@ Reproduce with:
 
 ### 1. One-Line Install & Update (`/opt/lse/` + `/usr/bin/lse`)
 
-Requires Linux (`x86_64`, kernel `>= 6.14` with `amdxdna` `/dev/accel/accel*` for NPU acceleration), `git`, `python3`, `uv`, and `curl`. Run the same command anytime to **install or update**:
+Run the same command anytime to **install or update** (requires only `curl`, `tar`, `zstd`, and `sha256sum`):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/T-Dynamos/LinuxStudioEffects/main/install.sh | sudo bash
 ```
 
-Or from a local checkout:
+The installer lets you choose between two standalone relocatable `/opt/lse` bundles from the [latest GitHub Release](https://github.com/T-Dynamos/LinuxStudioEffects/releases/latest):
 
-```bash
-sudo python3 install.py
-```
+- **`lse-npu-linux-x86_64.tar.zst`** (`--npu`) — full AMD Ryzen AI NPU + GPU + CPU runtime (includes bundled Python 3.12, XRT, `mlir_aie`, and `llvm-aie`).
+- **`lse-cpu-gpu-linux-x86_64.tar.zst`** (`--cpu-gpu`) — lightweight GPU + CPU bundle (no NPU runtime; **112.6 MiB** compressed / **403 MiB** unpacked).
 
-`install.py` provisions a private **Python 3.12** venv at `/opt/lse/.venv` (matching the `ubuntu-24.04` GitHub Actions XRT release build), installs NPU packages + `ryzen-ai-xrt-npu1-linux-x86_64.tar` only when an AMD NPU is detected (otherwise installs the CPU/GPU runtime cleanly), reuses any existing `/opt/lse/` venv and XRT bundle on updates, configures `v4l2loopback`/udev rules, and creates `/usr/bin/lse`. Pass `--xrt-bundle PATH_OR_URL` to use a local tarball or mirror.
+Native distro packages are also attached to every release for both `npu` and `cpu-gpu` variants:
+
+- **Debian / Ubuntu:** `linux-studio-effects-<variant>_<ver>_amd64.deb` (`sudo apt install ./linux-studio-effects-*.deb`)
+- **Fedora / RHEL / openSUSE:** `linux-studio-effects-<variant>-<ver>-1.x86_64.rpm` (`sudo dnf install ./linux-studio-effects-*.rpm`)
+- **Arch Linux:** `linux-studio-effects-<variant>-<ver>-1-x86_64.pkg.tar.zst` (`sudo pacman -U ./linux-studio-effects-*.pkg.tar.zst`)
+
+To build from a local checkout instead (requires `uv`), use `sudo python3 install.py` or `python3 scripts/build_bundle.py`.
 
 ### 2. Launch Studio TUI (`lse`)
 

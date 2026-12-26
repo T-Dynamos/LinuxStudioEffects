@@ -1,0 +1,309 @@
+#!/usr/bin/env python3
+"""Build standalone relocatable /opt/lse tar.zst bundles (cpu-gpu or npu)."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import os
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+
+DEFAULT_PYTHON_VERSION = "3.12"
+FINAL_ROOT = pathlib.Path("/opt/lse")
+MLIR_AIE_LATEST_WHEELS = "https://github.com/Xilinx/mlir-aie/releases/expanded_assets/latest-wheels-5"
+LLVM_AIE_NIGHTLY = "https://github.com/Xilinx/llvm-aie/releases/expanded_assets/nightly"
+XRT_BUNDLE_URL_DEFAULT = (
+    "https://github.com/T-Dynamos/LinuxStudioEffects/releases/latest/download/"
+    "ryzen-ai-xrt-npu1-linux-x86_64.tar"
+)
+XRT_BUNDLE_NAME = "ryzen-ai-xrt-npu1-linux-x86_64"
+
+
+def log(msg: str) -> None:
+    print(f"[bundle] {msg}", flush=True)
+
+
+def run(cmd: list[str], *, env: dict[str, str] | None = None) -> None:
+    subprocess.run(cmd, env=env, check=True)
+
+
+def sha256_file(path: pathlib.Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def ensure_uv() -> str:
+    found = shutil.which("uv")
+    if not found:
+        raise SystemExit("ERROR: 'uv' is required to build bundles.")
+    return found
+
+
+def find_standalone_python(uv: str, py_ver: str) -> pathlib.Path:
+    run([uv, "python", "install", py_ver])
+    out = subprocess.check_output([uv, "python", "find", "--managed-python", py_ver], text=True).strip()
+    py_exe = pathlib.Path(out).resolve()
+    # Layout: <root>/bin/python3.12
+    py_root = py_exe.parents[1]
+    if not (py_root / "lib").is_dir():
+        raise SystemExit(f"ERROR: Unexpected standalone Python layout at {py_root}")
+    return py_root
+
+
+def rewrite_text_prefix(file_path: pathlib.Path, old_prefix: str, new_prefix: str) -> None:
+    try:
+        raw = file_path.read_bytes()
+    except OSError:
+        return
+    if b"\x00" in raw or old_prefix.encode("utf-8") not in raw:
+        return
+    text = raw.decode("utf-8", errors="ignore")
+    updated = text.replace(old_prefix, new_prefix)
+    if updated != text:
+        file_path.write_text(updated, encoding="utf-8")
+
+
+def rewrite_relocatable_paths(stage_lse: pathlib.Path, final_lse: pathlib.Path) -> None:
+    old = str(stage_lse)
+    new = str(final_lse)
+
+    venv_dir = stage_lse / ".venv"
+    py_dir = stage_lse / "python"
+
+    # Rewrite venv symlinks pointing into stage_lse -> final_lse
+    bin_dir = venv_dir / "bin"
+    if bin_dir.is_dir():
+        for entry in bin_dir.iterdir():
+            if entry.is_symlink():
+                target = os.readlink(entry)
+                if target.startswith(old):
+                    entry.unlink()
+                    entry.symlink_to(target.replace(old, new, 1))
+            elif entry.is_file():
+                rewrite_text_prefix(entry, old, new)
+
+    # Rewrite pyvenv.cfg
+    cfg = venv_dir / "pyvenv.cfg"
+    if cfg.is_file():
+        rewrite_text_prefix(cfg, old, new)
+
+    # Rewrite .pth / runtime hooks inside site-packages
+    for sp in venv_dir.glob("lib/python*/site-packages"):
+        for f in (*sp.glob("*.pth"), *sp.glob("_ironenv_runtime.py")):
+            if f.is_file():
+                rewrite_text_prefix(f, old, new)
+
+    # Keep python/ clean of any stale caches if needed
+    _ = py_dir
+
+
+def unpack_xrt_bundle(venv_dir: pathlib.Path, xrt_source: str, tmp_dir: pathlib.Path) -> None:
+    if xrt_source.startswith(("http://", "https://")):
+        archive = tmp_dir / f"{XRT_BUNDLE_NAME}.tar"
+        log(f"Downloading XRT bundle from {xrt_source}...")
+        run(["curl", "-fL", "--retry", "2", "-o", str(archive), xrt_source])
+    else:
+        archive = pathlib.Path(xrt_source).expanduser().resolve()
+        if not archive.is_file():
+            raise SystemExit(f"ERROR: XRT bundle not found: {archive}")
+
+    extract_dir = tmp_dir / "xrt_extract"
+    extract_dir.mkdir(parents=True, exist_ok=True)
+    log(f"Extracting XRT bundle from {archive}...")
+    with tarfile.open(archive, mode="r:*") as tar:
+        tar.extractall(extract_dir, filter="data")
+
+    src_xrt = extract_dir / XRT_BUNDLE_NAME / "xrt"
+    if not src_xrt.is_dir():
+        raise SystemExit(f"ERROR: Expected {XRT_BUNDLE_NAME}/xrt inside {archive}")
+    dst_xrt = venv_dir / "xrt"
+    if dst_xrt.exists():
+        shutil.rmtree(dst_xrt)
+    shutil.copytree(src_xrt, dst_xrt, symlinks=True)
+
+
+def write_npu_hooks(stage_lse: pathlib.Path, final_lse: pathlib.Path) -> None:
+    venv_dir = stage_lse / ".venv"
+    final_venv = final_lse / ".venv"
+
+    site_pkgs = next(venv_dir.glob("lib/python*/site-packages"))
+    mlir_rel = (site_pkgs / "mlir_aie").relative_to(venv_dir)
+    peano_rel = (site_pkgs / "llvm-aie").relative_to(venv_dir)
+    final_mlir = final_venv / mlir_rel
+    final_peano = final_venv / peano_rel
+
+    iron_env_sh = venv_dir / "iron_env.sh"
+    iron_env_sh.write_text(
+        f"""# Generated by scripts/build_bundle.py
+_lse_venv="{final_venv}"
+export MLIR_AIE_INSTALL_DIR="{final_mlir}"
+export PEANO_INSTALL_DIR="{final_peano}"
+export XRT_ROOT="${{_lse_venv}}/xrt"
+export XILINX_XRT="${{XRT_ROOT}}"
+export NPU_RUNTIME="xrt"
+export AIE_XCLBINUTIL="${{XRT_ROOT}}/bin/xclbinutil"
+export PATH="${{MLIR_AIE_INSTALL_DIR}}/bin:${{_lse_venv}}/bin:${{XRT_ROOT}}/bin:${{PATH}}"
+export PYTHONPATH="${{XRT_ROOT}}/python:${{MLIR_AIE_INSTALL_DIR}}/python${{PYTHONPATH:+:${{PYTHONPATH}}}}"
+export LD_LIBRARY_PATH="${{XRT_ROOT}}/lib:${{MLIR_AIE_INSTALL_DIR}}/lib${{LD_LIBRARY_PATH:+:${{LD_LIBRARY_PATH}}}}"
+unset _lse_venv
+""",
+        encoding="utf-8",
+    )
+
+    runtime_hook = site_pkgs / "_ironenv_runtime.py"
+    runtime_hook.write_text(
+        f"""# Generated by scripts/build_bundle.py
+import os
+import sys
+
+_VENV = {str(final_venv)!r}
+_MLIR = {str(final_mlir)!r}
+_PEANO = {str(final_peano)!r}
+_XRT = os.path.join(_VENV, "xrt")
+os.environ.setdefault("MLIR_AIE_INSTALL_DIR", _MLIR)
+os.environ.setdefault("PEANO_INSTALL_DIR", _PEANO)
+os.environ.setdefault("XRT_ROOT", _XRT)
+os.environ.setdefault("XILINX_XRT", _XRT)
+os.environ.setdefault("NPU_RUNTIME", "xrt")
+os.environ.setdefault("AIE_XCLBINUTIL", os.path.join(_XRT, "bin", "xclbinutil"))
+for _p in (os.path.join(_XRT, "python"), os.path.join(_MLIR, "python")):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+""",
+        encoding="utf-8",
+    )
+    (site_pkgs / "ironenv_npu.pth").write_text("import _ironenv_runtime\n", encoding="utf-8")
+
+
+def write_bundle_launcher(stage_lse: pathlib.Path, final_lse: pathlib.Path, variant: str) -> None:
+    bin_dir = stage_lse / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    launcher = bin_dir / "lse"
+    launcher.write_text(
+        f"""#!/usr/bin/env bash
+set -euo pipefail
+if [ -f "{final_lse / '.venv' / 'iron_env.sh'}" ]; then
+    . "{final_lse / '.venv' / 'iron_env.sh'}"
+fi
+exec "{final_lse / '.venv' / 'bin' / 'python'}" -m linux_studio_effects.tui "$@"
+""",
+        encoding="utf-8",
+    )
+    os.chmod(launcher, 0o755)
+    (stage_lse / "VARIANT").write_text(f"{variant}\n", encoding="utf-8")
+
+
+def build_bundle(
+    *,
+    variant: str,
+    repo_dir: pathlib.Path,
+    work_dir: pathlib.Path,
+    out_dir: pathlib.Path,
+    python_version: str,
+    xrt_bundle: str,
+    keep_stage: bool = False,
+) -> pathlib.Path:
+    uv = ensure_uv()
+    work_dir.mkdir(parents=True, exist_ok=True)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    bundle_name = f"lse-{variant}-linux-x86_64"
+    stage_root = work_dir / f"stage-{variant}"
+    if stage_root.exists():
+        shutil.rmtree(stage_root)
+    stage_lse = stage_root / "lse"
+    stage_lse.mkdir(parents=True)
+
+    py_src = find_standalone_python(uv, python_version)
+    log(f"Copying standalone Python {python_version} from {py_src}...")
+    shutil.copytree(py_src, stage_lse / "python", symlinks=True)
+
+    stage_py = stage_lse / "python" / "bin" / f"python{python_version}"
+    venv_dir = stage_lse / ".venv"
+    log(f"Creating venv at {venv_dir}...")
+    run([uv, "venv", "--seed", "--python", str(stage_py), str(venv_dir)])
+    venv_py = str(venv_dir / "bin" / "python")
+
+    core_pkgs = ["numpy>=2.0,<3.0", "av>=14", "textual", "kivy", "ncnn"]
+    if variant == "npu":
+        core_pkgs.extend(["ml_dtypes>=0.6.0", "cloudpickle"])
+    log(f"Installing core packages for {variant}...")
+    run([uv, "pip", "install", "--python", venv_py, *core_pkgs])
+
+    if variant == "npu":
+        log("Installing mlir_aie and llvm-aie...")
+        run([uv, "pip", "install", "--python", venv_py, "--pre", "mlir_aie", "-f", MLIR_AIE_LATEST_WHEELS])
+        run([uv, "pip", "install", "--python", venv_py, "--pre", "llvm-aie", "-f", LLVM_AIE_NIGHTLY])
+
+        with tempfile.TemporaryDirectory(dir=str(work_dir)) as td:
+            unpack_xrt_bundle(venv_dir, xrt_bundle, pathlib.Path(td))
+        write_npu_hooks(stage_lse, FINAL_ROOT)
+
+    log(f"Installing linux-studio-effects from {repo_dir}...")
+    run([uv, "pip", "install", "--python", venv_py, "--no-deps", str(repo_dir)])
+
+    write_bundle_launcher(stage_lse, FINAL_ROOT, variant)
+    rewrite_relocatable_paths(stage_lse, FINAL_ROOT)
+
+    # Strip __pycache__ / .pyc / pip cache to shrink bundle size slightly? Keep .pyc for fast startup? Strip only pip wheel/test clutter.
+    for d in list(stage_lse.glob(".venv/lib/python*/site-packages/*/tests")):
+        if d.is_dir():
+            shutil.rmtree(d, ignore_errors=True)
+
+    # Measure unpacked size
+    du_out = subprocess.check_output(["du", "-sh", str(stage_lse)], text=True).strip()
+    log(f"Unpacked {variant} size: {du_out}")
+
+    out_tar_zst = out_dir / f"{bundle_name}.tar.zst"
+    out_sha = out_dir / f"{bundle_name}.tar.zst.sha256"
+    if out_tar_zst.exists():
+        out_tar_zst.unlink()
+    log(f"Packing {out_tar_zst}...")
+    run(["tar", "-C", str(stage_root), "--zstd", "-cf", str(out_tar_zst), "lse"])
+
+    digest = sha256_file(out_tar_zst)
+    out_sha.write_text(f"{digest}  {out_tar_zst.name}\n", encoding="utf-8")
+    size_mb = out_tar_zst.stat().st_size / (1024 * 1024)
+    log(f"Built {out_tar_zst.name}: {size_mb:.1f} MiB (sha256={digest[:16]}...)")
+
+    if not keep_stage:
+        shutil.rmtree(stage_root, ignore_errors=True)
+    return out_tar_zst
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--variant", choices=("cpu-gpu", "npu", "both"), default="both")
+    parser.add_argument("--work-dir", type=pathlib.Path, default=pathlib.Path("/tmp/lse-bundle-work"))
+    parser.add_argument("--out-dir", type=pathlib.Path, default=pathlib.Path("dist"))
+    parser.add_argument("--python", default=DEFAULT_PYTHON_VERSION)
+    parser.add_argument("--xrt-bundle", default=XRT_BUNDLE_URL_DEFAULT)
+    parser.add_argument("--keep-stage", action="store_true")
+    args = parser.parse_args()
+
+    repo_dir = pathlib.Path(__file__).resolve().parents[1]
+    variants = ("cpu-gpu", "npu") if args.variant == "both" else (args.variant,)
+    for v in variants:
+        build_bundle(
+            variant=v,
+            repo_dir=repo_dir,
+            work_dir=args.work_dir.resolve(),
+            out_dir=args.out_dir.resolve(),
+            python_version=args.python,
+            xrt_bundle=args.xrt_bundle,
+            keep_stage=args.keep_stage,
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

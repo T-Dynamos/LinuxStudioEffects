@@ -31,6 +31,20 @@ LinuxStudioEffects focuses strictly on video/camera effects. For real-time micro
 
 ## Benchmarks
 
+### Power Efficiency (NPU vs GPU vs CPU)
+
+Running `background_segmentation` on the AMD Ryzen AI NPU cuts added APU power by **>2×** and CPU usage by **~20×** compared to CPU (`+2.19 W` / `74%` vs `+4.54 W` / `1474%` at 1080p30):
+
+![Power Efficiency Benchmark](media/power_benchmark.png)
+
+Reproduce with:
+
+```bash
+/opt/lse/.venv/bin/python scripts/benchmark_power.py --synthetic
+```
+
+### Model Throughput
+
 ![Backend Benchmark](scripts/benchmark_backends.png)
 
 Reproduce with:

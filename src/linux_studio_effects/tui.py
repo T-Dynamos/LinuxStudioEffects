@@ -489,38 +489,79 @@ class StudioEffectsApp(App[None]):
         height: 1fr;
     }
     #left_panel {
-        width: 34;
+        width: 38;
         border: round $panel;
-        padding: 1;
+        padding: 0 1;
+    }
+    #effect_checks {
+        height: auto;
+        margin-bottom: 1;
+    }
+    #effect_checks Checkbox {
+        height: auto;
+        margin: 0;
+        padding: 0 1;
+    }
+    #device_radio {
+        height: auto;
+        margin-bottom: 1;
+    }
+    #pipeline_panel {
+        height: auto;
+        padding: 1 1;
+        margin-top: 1;
+        border: round $accent;
+        background: $surface;
+    }
+    #params_readout {
+        height: auto;
+        padding: 0 1;
+        margin-top: 1;
+        color: $text-muted;
     }
     #controls_panel {
         width: 1fr;
         border: round $panel;
-        padding: 1 2;
+        padding: 0 1;
+    }
+    .control_card {
+        height: auto;
+        border: round $panel;
+        background: $surface;
+        padding: 0 1;
+        margin-bottom: 1;
     }
     .section_title {
         text-style: bold;
         color: $accent;
-        margin-top: 1;
+        margin-top: 0;
+        margin-bottom: 0;
     }
     .btn_row {
         height: auto;
+        align: left middle;
+        margin-top: 0;
         margin-bottom: 1;
     }
     .btn_row Button {
         margin-right: 1;
-        min-width: 10;
+        min-width: 9;
+    }
+    .val_badge {
+        width: auto;
+        min-width: 8;
+        padding: 0 1;
+        margin-right: 1;
+        content-align: center middle;
+        color: $warning;
+        text-style: bold;
     }
     #lut_path_input {
         width: 1fr;
         margin-right: 1;
     }
-    #mirror_row {
-        height: 3;
-        align: left middle;
-    }
     #log_panel {
-        height: 7;
+        height: 6;
         border: round $panel;
     }
     #quality_slider {
@@ -529,18 +570,13 @@ class StudioEffectsApp(App[None]):
         content-align: left middle;
         padding: 0 1;
     }
-    #light_pad {
-        height: 6;
-        width: 34;
-        padding: 0 1;
-        border: round $accent;
-        background: $surface;
-    }
     """
 
     BINDINGS = [
         Binding("q", "quit", "Quit"),
         Binding("m", "toggle_mirror", "Mirror"),
+        Binding("l", "toggle_log", "Log"),
+        Binding("c", "clear_log", "Clear"),
         Binding("1", "select_effect('background_segmentation')", "BGSeg"),
         Binding("2", "select_effect('automatic_framing')", "Framing"),
         Binding("3", "select_effect('aesthetic_lut')", "LUT"),
@@ -600,47 +636,57 @@ class StudioEffectsApp(App[None]):
                 with RadioSet(id="device_radio"):
                     for dev in ("auto", "npu", "gpu", "cpu"):
                         yield RadioButton(dev.upper(), id=f"dev_{dev}", value=(dev == self._device))
-            with VerticalScroll(id="controls_panel"):
-                yield Static("Quality / Model Resolution & Input Resolution", classes="section_title")
-                with Horizontal(classes="btn_row"):
-                    yield Button("Qual -", id="qual_dec")
-                    yield QualitySlider(self._quality_level, id="quality_slider")
-                    yield Button("Qual +", id="qual_inc")
-                with Horizontal(classes="btn_row"):
-                    res_choices: list[tuple[int, int]] = [(1920, 1080), (1280, 720), (640, 480)]
-                    if self._in_size not in res_choices:
-                        res_choices.insert(0, self._in_size)
-                    for rw, rh in res_choices:
-                        yield Button(f"{rw}x{rh}", id=f"res_{rw}x{rh}", variant="primary" if (rw, rh) == self._in_size else "default")
-                yield Static("Background Segmentation & Framing", classes="section_title")
-                with Horizontal(classes="btn_row"):
-                    for m in _BG_MODES:
-                        yield Button(f"bg:{m}", id=f"bg_{m}", variant="primary" if m == self._bg_mode else "default")
-                    yield Button("Blur -", id="blur_dec")
-                    yield Button("Blur +", id="blur_inc")
-                    yield Button("Zoom -", id="zoom_dec")
-                    yield Button("Zoom +", id="zoom_inc")
-                yield Static("Aesthetic LUT (.cube)", classes="section_title")
-                with Horizontal(classes="btn_row"):
-                    for preset in BUILTIN_LUT_PRESETS:
-                        yield Button(preset, id=f"lut_{preset}", variant="primary" if preset == self._lut else "default")
-                    yield Button("LUT -", id="lut_str_dec")
-                    yield Button("LUT +", id="lut_str_inc")
-                with Horizontal(classes="btn_row"):
-                    yield Input(
-                        value="" if self._lut in BUILTIN_LUT_PRESETS else self._lut,
-                        placeholder="/path/to/custom.cube",
-                        id="lut_path_input",
-                    )
-                    yield Button("Load .cube", id="lut_load_btn")
-                yield Static("Eye Contact", classes="section_title")
-                with Horizontal(classes="btn_row"):
-                    for em in _EYE_MODES:
-                        yield Button(f"eye:{em}", id=f"eye_{em}", variant="primary" if em == self._eye_mode else "default")
-                    yield Button("Eye -", id="eye_str_dec")
-                    yield Button("Eye +", id="eye_str_inc")
-                yield Static(Text.from_markup(self._params_summary()), id="params_readout")
                 yield Static(Text.from_markup(self._pipeline_markup()), id="pipeline_panel")
+                yield Static(Text.from_markup(self._params_summary()), id="params_readout")
+            with VerticalScroll(id="controls_panel"):
+                with VerticalScroll(classes="control_card"):
+                    yield Static("Quality & Input Resolution", classes="section_title")
+                    with Horizontal(classes="btn_row"):
+                        yield Button("Qual -", id="qual_dec")
+                        yield QualitySlider(self._quality_level, id="quality_slider")
+                        yield Button("Qual +", id="qual_inc")
+                    with Horizontal(classes="btn_row"):
+                        res_choices: list[tuple[int, int]] = [(1920, 1080), (1280, 720), (640, 480)]
+                        if self._in_size not in res_choices:
+                            res_choices.insert(0, self._in_size)
+                        for rw, rh in res_choices:
+                            yield Button(f"{rw}x{rh}", id=f"res_{rw}x{rh}", variant="primary" if (rw, rh) == self._in_size else "default")
+                with VerticalScroll(classes="control_card"):
+                    yield Static("Background Segmentation & Framing", classes="section_title")
+                    with Horizontal(classes="btn_row"):
+                        for m in _BG_MODES:
+                            yield Button(f"bg:{m}", id=f"bg_{m}", variant="primary" if m == self._bg_mode else "default")
+                    with Horizontal(classes="btn_row"):
+                        yield Button("Blur -", id="blur_dec")
+                        yield Static(f"{self._blur_strength:.2f}", id="blur_val", classes="val_badge")
+                        yield Button("Blur +", id="blur_inc")
+                        yield Button("Zoom -", id="zoom_dec")
+                        yield Static(f"{self._max_zoom:.2f}x", id="zoom_val", classes="val_badge")
+                        yield Button("Zoom +", id="zoom_inc")
+                with VerticalScroll(classes="control_card"):
+                    yield Static("Aesthetic LUT (.cube)", classes="section_title")
+                    for row_start in range(0, len(BUILTIN_LUT_PRESETS), 4):
+                        with Horizontal(classes="btn_row"):
+                            for preset in BUILTIN_LUT_PRESETS[row_start : row_start + 4]:
+                                yield Button(preset, id=f"lut_{preset}", variant="primary" if preset == self._lut else "default")
+                    with Horizontal(classes="btn_row"):
+                        yield Button("LUT -", id="lut_str_dec")
+                        yield Static(f"{self._lut_strength:.2f}", id="lut_val", classes="val_badge")
+                        yield Button("LUT +", id="lut_str_inc")
+                        yield Input(
+                            value="" if self._lut in BUILTIN_LUT_PRESETS else self._lut,
+                            placeholder="/path/to/custom.cube",
+                            id="lut_path_input",
+                        )
+                        yield Button("Load .cube", id="lut_load_btn")
+                with VerticalScroll(classes="control_card"):
+                    yield Static("Eye Contact", classes="section_title")
+                    with Horizontal(classes="btn_row"):
+                        for em in _EYE_MODES:
+                            yield Button(f"eye:{em}", id=f"eye_{em}", variant="primary" if em == self._eye_mode else "default")
+                        yield Button("Eye -", id="eye_str_dec")
+                        yield Static(f"{self._eye_strength:.2f}", id="eye_val", classes="val_badge")
+                        yield Button("Eye +", id="eye_str_inc")
         yield RichLog(id="log_panel", markup=True, highlight=False)
         yield Footer()
 
@@ -661,11 +707,10 @@ class StudioEffectsApp(App[None]):
     def _params_summary(self) -> str:
         ms_txt = f"{self._model_size}px" if self._model_size is not None else "preset"
         return (
-            f"Active: [bold]{self._effect_name}[/] ({self._device}, {self._quality}, model={ms_txt}, "
-            f"in={self._in_size[0]}x{self._in_size[1]}, mirror={self._mirror}) | "
-            f"bg={self._bg_mode} blur={self._blur_strength:.2f} zoom<={self._max_zoom:.2f} | "
-            f"eye={self._eye_mode}@{self._eye_strength:.2f} | "
-            f"lut={pathlib.Path(self._lut).name}@{self._lut_strength:.2f}"
+            f"[bold]{self._device.upper()}[/] · {self._quality} ({ms_txt}) · {self._in_size[0]}x{self._in_size[1]}\n"
+            f"bg={self._bg_mode} blur={self._blur_strength:.2f} zoom<={self._max_zoom:.2f}\n"
+            f"lut={pathlib.Path(self._lut).name}@{self._lut_strength:.2f}\n"
+            f"eye={self._eye_mode}@{self._eye_strength:.2f}"
         )
 
     def _build_single_effect(self, eff: str, backend: str) -> FrameEffect:
@@ -977,49 +1022,36 @@ class StudioEffectsApp(App[None]):
         self.query_one("#params_readout", Static).update(Text.from_markup(self._params_summary()))
         self._log(f"Light ball -> {'ON' if self._show_light_ball else 'OFF'}")
 
+    def _set_btn_group_active(self, prefix: str, active_id: str) -> None:
+        for btn in self.query("Button"):
+            if (btn.id or "").startswith(prefix):
+                btn.variant = "primary" if btn.id == active_id else "default"
+
+    def _update_badge(self, widget_id: str, text: str) -> None:
+        matches = self.query(f"#{widget_id}")
+        if matches:
+            matches.first(Static).update(text)
+
     def on_button_pressed(self, event: Button.Pressed) -> None:
         bid = event.button.id or ""
-        if bid == "light_ball_toggle":
-            self.action_toggle_light_ball()
-            return
         if bid in ("qual_dec", "qual_inc"):
             self._set_quality_level(self._quality_level + (-1 if bid == "qual_dec" else 1))
             return
-        if bid in ("lpos_left", "lpos_right", "lpos_up", "lpos_down", "lpos_near", "lpos_far"):
-            lx, ly, lz = self._light_pos
-            step = 0.12
-            if bid == "lpos_left":
-                lx -= step
-            elif bid == "lpos_right":
-                lx += step
-            elif bid == "lpos_up":
-                ly -= step
-            elif bid == "lpos_down":
-                ly += step
-            elif bid == "lpos_near":
-                lz -= 0.15
-            elif bid == "lpos_far":
-                lz += 0.15
-            self._set_light_pos((lx, ly, lz))
-            return
-        if bid.startswith("src_"):
-            self._light_source = bid.removeprefix("src_")
-        elif bid.startswith("col_"):
-            self._color_preset = bid.removeprefix("col_")
-        elif bid in ("int_dec", "int_inc"):
-            self._intensity = round(max(0.2, min(4.0, self._intensity + (-0.2 if bid == "int_dec" else 0.2))), 2)
-        elif bid in ("blur_dec", "blur_inc"):
+        if bid in ("blur_dec", "blur_inc"):
             max_blur = 2.0 if "background_segmentation" in self._active_effects else 1.0
             self._blur_strength = round(max(0.0, min(max_blur, self._blur_strength + (-0.1 if bid == "blur_dec" else 0.1))), 2)
+            self._update_badge("blur_val", f"{self._blur_strength:.2f}")
             if self._controller and "background_segmentation" in self._active_effects:
                 self._controller.update_params(blur_strength=self._blur_strength)
         elif bid.startswith("bg_"):
             self._bg_mode = bid.removeprefix("bg_")
+            self._set_btn_group_active("bg_", bid)
             if self._controller and "background_segmentation" in self._active_effects:
                 self._controller.update_params(mode=self._bg_mode)
                 self._log(f"Segmentation mode -> {self._bg_mode}")
         elif bid in ("zoom_dec", "zoom_inc"):
             self._max_zoom = round(max(1.0, min(3.0, self._max_zoom + (-0.2 if bid == "zoom_dec" else 0.2))), 2)
+            self._update_badge("zoom_val", f"{self._max_zoom:.2f}x")
             if self._controller and "automatic_framing" in self._active_effects:
                 self._controller.update_params(max_zoom=self._max_zoom)
         elif bid == "lut_load_btn":
@@ -1027,6 +1059,7 @@ class StudioEffectsApp(App[None]):
             return
         elif bid in ("lut_str_dec", "lut_str_inc"):
             self._lut_strength = round(max(0.0, min(1.0, self._lut_strength + (-0.1 if bid == "lut_str_dec" else 0.1))), 2)
+            self._update_badge("lut_val", f"{self._lut_strength:.2f}")
             if self._controller and "aesthetic_lut" in self._active_effects:
                 self._controller.update_params(strength=self._lut_strength)
         elif bid.startswith("lut_"):
@@ -1034,19 +1067,19 @@ class StudioEffectsApp(App[None]):
             return
         elif bid in ("eye_str_dec", "eye_str_inc"):
             self._eye_strength = round(max(0.0, min(1.0, self._eye_strength + (-0.1 if bid == "eye_str_dec" else 0.1))), 2)
+            self._update_badge("eye_val", f"{self._eye_strength:.2f}")
             if self._controller and "eye_contact" in self._active_effects:
                 self._controller.update_params(strength=self._eye_strength)
         elif bid.startswith("eye_"):
             self._eye_mode = bid.removeprefix("eye_")
+            self._set_btn_group_active("eye_", bid)
             if self._controller and "eye_contact" in self._active_effects:
                 self._controller.update_params(mode=self._eye_mode, strength=self._eye_strength)
                 self._log(f"Eye Contact mode -> {self._eye_mode}")
         elif bid.startswith("res_"):
             self._in_size = _parse_size(bid.removeprefix("res_"))
             self.args.in_size = self._in_size
-            for btn in self.query("Button"):
-                if (btn.id or "").startswith("res_"):
-                    btn.variant = "primary" if btn.id == bid else "default"
+            self._set_btn_group_active("res_", bid)
             self._log(f"[cyan]Input resolution ->[/] {self._in_size[0]}x{self._in_size[1]}")
             self._restart_stream()
             return
@@ -1078,6 +1111,13 @@ class StudioEffectsApp(App[None]):
 
     def action_toggle_mirror(self) -> None:
         self.action_select_effect("mirror")
+
+    def action_toggle_log(self) -> None:
+        log = self.query_one("#log_panel", RichLog)
+        log.display = not log.display
+
+    def action_clear_log(self) -> None:
+        self.query_one("#log_panel", RichLog).clear()
 
     def action_select_effect(self, name: str) -> None:
         chk = self.query_one(f"#eff_{name}", Checkbox)

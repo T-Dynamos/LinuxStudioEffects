@@ -19,6 +19,13 @@ BUILTIN_LUT_PRESETS: tuple[str, ...] = (
     "vintage_matte",
     "noir_contrast",
     "pastel_glow",
+    "classic_chrome",
+    "velvia",
+    "astia",
+    "acros_bw",
+    "portra_160",
+    "ektar_100",
+    "fuji_400h",
 )
 
 

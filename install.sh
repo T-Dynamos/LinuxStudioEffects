@@ -97,6 +97,19 @@ fi
 TMP_DIR="$(mktemp -d -t lse-install.XXXXXX)"
 trap 'rm -rf "${TMP_DIR}"' EXIT
 
+download_with_progress() {
+    local url="$1"
+    local dest="$2"
+    local label="${3:-$(basename "${dest}")}"
+    local bytes size_mb=""
+    bytes="$(curl -fsSLI "${url}" 2>/dev/null | awk 'tolower($1)=="content-length:" {val=$2} END {gsub(/\r/,"",val); print val}' || true)"
+    if [[ "${bytes}" =~ ^[0-9]+$ ]] && [ "${bytes}" -gt 0 ]; then
+        size_mb="$(awk -v b="${bytes}" 'BEGIN {printf " (%.1f MB)", b / 1048576}')"
+    fi
+    echo "[lse-install] Downloading ${label}${size_mb}..."
+    curl -fL --retry 2 -o "${dest}" "${url}"
+}
+
 install_tar_fallback() {
     for cmd in tar zstd sha256sum; do
         if ! command -v "${cmd}" >/dev/null 2>&1; then
@@ -107,8 +120,7 @@ install_tar_fallback() {
 
     local archive_name="lse-${VARIANT}-linux-x86_64.tar.zst"
     local archive_url="${BASE_URL}/${archive_name}"
-    echo "[lse-install] Downloading standalone bundle ${archive_name}..."
-    curl -fL --progress-bar --retry 2 -o "${TMP_DIR}/${archive_name}" "${archive_url}"
+    download_with_progress "${archive_url}" "${TMP_DIR}/${archive_name}" "${archive_name}"
     curl -fsSL --retry 2 -o "${TMP_DIR}/${archive_name}.sha256" "${archive_url}.sha256"
 
     echo "[lse-install] Verifying SHA-256 checksum..."
@@ -138,7 +150,7 @@ installed_via="${PKG_FORMAT}"
 case "${PKG_FORMAT}" in
     arch)
         pkg_file="linux-studio-effects-${VARIANT}-${VERSION}-1-x86_64.pkg.tar.zst"
-        if [ -n "${VERSION}" ] && curl -fL --progress-bar --retry 2 -o "${TMP_DIR}/${pkg_file}" "${BASE_URL}/${pkg_file}"; then
+        if [ -n "${VERSION}" ] && download_with_progress "${BASE_URL}/${pkg_file}" "${TMP_DIR}/${pkg_file}" "${pkg_file}"; then
             echo "[lse-install] Installing Arch package (${pkg_file})..."
             pacman -U --noconfirm "${TMP_DIR}/${pkg_file}"
         else
@@ -149,7 +161,7 @@ case "${PKG_FORMAT}" in
         ;;
     deb)
         pkg_file="linux-studio-effects-${VARIANT}_${VERSION}_amd64.deb"
-        if [ -n "${VERSION}" ] && curl -fL --progress-bar --retry 2 -o "${TMP_DIR}/${pkg_file}" "${BASE_URL}/${pkg_file}"; then
+        if [ -n "${VERSION}" ] && download_with_progress "${BASE_URL}/${pkg_file}" "${TMP_DIR}/${pkg_file}" "${pkg_file}"; then
             echo "[lse-install] Installing Debian/Ubuntu package (${pkg_file})..."
             apt-get install -y "${TMP_DIR}/${pkg_file}"
         else
@@ -160,7 +172,7 @@ case "${PKG_FORMAT}" in
         ;;
     rpm)
         pkg_file="linux-studio-effects-${VARIANT}-${VERSION}-1.x86_64.rpm"
-        if [ -n "${VERSION}" ] && curl -fL --progress-bar --retry 2 -o "${TMP_DIR}/${pkg_file}" "${BASE_URL}/${pkg_file}"; then
+        if [ -n "${VERSION}" ] && download_with_progress "${BASE_URL}/${pkg_file}" "${TMP_DIR}/${pkg_file}" "${pkg_file}"; then
             echo "[lse-install] Installing RPM package (${pkg_file})..."
             if command -v dnf >/dev/null 2>&1; then
                 dnf install -y "${TMP_DIR}/${pkg_file}"

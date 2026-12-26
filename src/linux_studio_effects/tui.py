@@ -373,7 +373,7 @@ class QualitySlider(Static):
         label, _, m_sz, v_sz = _QUALITY_LEVELS[self._level]
         filled = int(round(((self._level + 1) / len(_QUALITY_LEVELS)) * self._BAR_W))
         bar = "█" * filled + "░" * (self._BAR_W - filled)
-        return Text.from_markup(f"[bold cyan][{bar}][/] [bold]{label}[/] (seg={m_sz}px / depth={v_sz}px)")
+        return Text.from_markup(f"[bold cyan][{bar}][/] [bold]{label}[/] (model={m_sz}px)")
 
     def on_mount(self) -> None:
         self.update(self._render_slider())
@@ -498,13 +498,17 @@ class StudioEffectsApp(App[None]):
         margin-bottom: 1;
     }
     #effect_checks Checkbox {
-        height: auto;
+        height: 1;
         margin: 0;
         padding: 0 1;
+        border: none;
+        background: transparent;
     }
     #device_radio {
         height: auto;
-        margin-bottom: 1;
+        margin-bottom: 0;
+        border: none;
+        background: transparent;
     }
     #pipeline_panel {
         height: auto;
@@ -549,7 +553,8 @@ class StudioEffectsApp(App[None]):
     }
     .val_badge {
         width: auto;
-        min-width: 8;
+        min-width: 7;
+        height: 3;
         padding: 0 1;
         margin-right: 1;
         content-align: center middle;
@@ -809,7 +814,7 @@ class StudioEffectsApp(App[None]):
         )
         line2 = (
             f"[dim]Effect lag vs video:[/] [bold yellow]{lag_ms:.0f}ms[/] ([cyan]{lag_frames}f[/], ema={st['ema_lag_ms']:.0f}ms)  |  "
-            f"[dim]Model:[/] [magenta]{m_txt}[/] ({updates_per_s:.1f} updates/s)  |  mirror={st['mirror']}"
+            f"[dim]Model:[/] [magenta]{m_txt}[/] ({updates_per_s:.1f} updates/s)"
         )
         banner.update(Text.from_markup(f"{line1}\n{line2}"))
 

@@ -1,6 +1,8 @@
 name: Build XRT NPU runtime bundle
 
 on:
+  release:
+    types: [published]
   workflow_dispatch:
     inputs:
       xdna_ref:
@@ -10,7 +12,7 @@ on:
         default: 31c01f2019e79e13603239478dad8291a27897a5
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build-bundle:
@@ -25,7 +27,7 @@ jobs:
     steps:
       - name: Clone AMD XDNA driver and XRT sources
         env:
-          XDNA_REF: ${{ inputs.xdna_ref }}
+          XDNA_REF: ${{ inputs.xdna_ref || '31c01f2019e79e13603239478dad8291a27897a5' }}
         run: |
           git clone https://github.com/amd/xdna-driver.git "$XDNA_SRC"
           git -C "$XDNA_SRC" checkout "$XDNA_REF"
@@ -50,7 +52,7 @@ jobs:
           PY
           cd "$XDNA_SRC/xrt/build"
           CXXFLAGS="-D_GLIBCXX_USE_CXX11_ABI=1 ${CXXFLAGS:-}" \
-            ./build.sh -npu -opt -noctest -noinit -j 16 -install_prefix "$XRT_PREFIX"
+            ./build.sh -npu -opt -noctest -noinit -j "$(nproc)" -install_prefix "$XRT_PREFIX"
           xrt_stage="$XDNA_SRC/xrt/build/Release$XRT_PREFIX"
           test -x "$xrt_stage/bin/xrt-smi"
           mkdir -p "$XRT_PREFIX"
@@ -60,7 +62,7 @@ jobs:
         run: |
           cd "$XDNA_SRC/build"
           PKG_CONFIG_PATH="$XRT_PREFIX/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" \
-            ./build.sh -release -nokmod -j 16 -install_prefix "$XRT_PREFIX"
+            ./build.sh -release -nokmod -j "$(nproc)" -install_prefix "$XRT_PREFIX"
           plugin_stage="$XDNA_SRC/build/Release$XRT_PREFIX"
           test -f "$plugin_stage/lib/libxrt_driver_xdna.so.2"
           cp -a "$plugin_stage/." "$XRT_PREFIX/"
@@ -142,3 +144,13 @@ jobs:
             ${{ runner.temp }}/ryzen-ai-xrt-npu1-linux-x86_64.tar.sha256
           if-no-files-found: error
           retention-days: 14
+
+      - name: Upload bundle to GitHub Release
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "${{ github.event.release.tag_name }}" \
+            "${{ runner.temp }}/ryzen-ai-xrt-npu1-linux-x86_64.tar" \
+            "${{ runner.temp }}/ryzen-ai-xrt-npu1-linux-x86_64.tar.sha256" \
+            --clobber

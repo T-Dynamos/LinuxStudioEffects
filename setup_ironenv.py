@@ -25,7 +25,10 @@ MLIR_AIE_LATEST_WHEELS = "https://github.com/Xilinx/mlir-aie/releases/expanded_a
 MLIR_AIE_RELEASE_URL = "https://github.com/Xilinx/mlir-aie/releases"
 MLIR_AIE_RAW_URL = "https://raw.githubusercontent.com/Xilinx/mlir-aie"
 LLVM_AIE_NIGHTLY = "https://github.com/Xilinx/llvm-aie/releases/expanded_assets/nightly"
-XRT_BUNDLE_DEFAULT = pathlib.Path("/home/tdynamos/amdnpu/dist/ryzen-ai-xrt-npu1-linux-x86_64.tar")
+XRT_BUNDLE_DEFAULT = (
+    "https://github.com/T-Dynamos/LinuxStudioEffects/releases/download/"
+    "v0.1.0/ryzen-ai-xrt-npu1-linux-x86_64.tar"
+)
 XRT_BUNDLE_NAME = "ryzen-ai-xrt-npu1-linux-x86_64"
 
 ACTIVATE_MARKER_START = "# >>> ironenv-npu >>>"

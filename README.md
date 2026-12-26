@@ -2,14 +2,26 @@
 
 Real-time camera AI effects for Linux, accelerated on **AMD Ryzen AI NPUs** via [MLIR-AIE / IRON](https://github.com/Xilinx/mlir-aie) and standalone XRT.
 
+![LinuxStudioEffects Studio TUI](media/tui.png)
+
 ## Effects
 
-- `background_segmentation`: MODNet portrait matting for blur, image, color, or matte output (`cpu` / `gpu` / `npu`)
-- `automatic_framing`: MODNet portrait tracking with smooth pan, crop, and zoom (`cpu` / `gpu` / `npu`)
-- `eye_contact`: MediaPipe BlazeFace + IrisLandmark whole-eye gaze redirection (`cpu` / `gpu` / `npu`)
-- `aesthetic_lut`: 3D `.cube` film LUT color grading (`cpu`)
+All compositing effects render through an offscreen Kivy FBO / GLSL shader pipeline (`gpu` inference uses `ncnn` Vulkan on AMD Radeon 780M). Multiple effects can be stacked together — the pipeline planner automatically scores backends and shares models (e.g., reusing a single MODNet matte across `background_segmentation` and `automatic_framing`).
 
-All compositing effects render through an offscreen Kivy FBO / GLSL shader pipeline (`gpu` inference uses `ncnn` Vulkan on AMD Radeon 780M).
+| Effect | Description | Backends | Demo |
+| --- | --- | --- | --- |
+| `background_segmentation` | MODNet portrait matting for linear-light background blur, image, color, or matte output | `cpu` / `gpu` / `npu` | _Coming soon (`media/background_segmentation.gif`)_ |
+| `automatic_framing` | MODNet portrait tracking with smooth pan, crop, and zoom | `cpu` / `gpu` / `npu` | _Coming soon (`media/automatic_framing.gif`)_ |
+| `eye_contact` | MediaPipe BlazeFace + IrisLandmark whole-eye gaze redirection (Standard & Teleprompter) | `cpu` / `gpu` / `npu` | _Coming soon (`media/eye_contact.gif`)_ |
+| `aesthetic_lut` | 3D `.cube` film LUT color grading (12 built-in presets + custom `.cube` files) | `cpu` | _Coming soon (`media/aesthetic_lut.gif`)_ |
+| `mirror` | Horizontal camera flip | `cpu` / `npu` | — |
+
+### Built-in LUT Presets (`aesthetic_lut`)
+
+12 `17x17x17` `.cube` presets are bundled under `src/linux_studio_effects/video/effects/aesthetic_lut/luts/`:
+
+- **Original:** `warm_film`, `teal_orange`, `vintage_matte`, `noir_contrast`, `pastel_glow`
+- **Film emulations** (MIT License, from [YahiaAngelo/Film-Luts](https://github.com/YahiaAngelo/Film-Luts)): `classic_chrome`, `velvia`, `astia`, `acros_bw`, `portra_160`, `ektar_100`, `fuji_400h`
 
 For NPU offload details, see [MODNet NPU Offload](src/linux_studio_effects/models/modnet/NPU_OFFLOAD.md).
 
@@ -38,27 +50,37 @@ python3 setup_ironenv.py
 source .ironenv/bin/activate
 ```
 
-Pass `--xrt-bundle PATH_OR_URL` if your XRT tarball is not at the default path.
+By default, `setup_ironenv.py` downloads the standalone XRT runtime bundle (`ryzen-ai-xrt-npu1-linux-x86_64.tar` + `.sha256`) from the [`v0.1.0` GitHub Release](https://github.com/T-Dynamos/LinuxStudioEffects/releases/tag/v0.1.0). Pass `--xrt-bundle PATH_OR_URL` to use a local tarball or mirror.
 
-### 2. Launch Studio TUI (`lse-ui`)
+### 2. Virtual Camera Setup (`v4l2loopback`)
 
-Streams your webcam to `v4l2loopback` (`/dev/video4`) with live effect/backend/quality/resolution controls and FPS/latency telemetry:
+Create a labeled virtual camera device (`LinuxStudioEffects Camera`) with non-root access:
+
+```bash
+./cam_setup.sh
+```
+
+### 3. Launch Studio TUI (`lse-ui`)
+
+Streams your webcam to `v4l2loopback` with live multi-effect composition, backend/quality/resolution controls, and FPS/latency telemetry:
 
 ```bash
 lse-ui
-lse-ui --effect background_segmentation --bg-mode blur --quality fast
-lse-ui --effect automatic_framing --quality balanced
-lse-ui --effect eye_contact --device npu --mirror
+lse-ui --effects background_segmentation,automatic_framing --bg-mode blur --quality balanced
+lse-ui --effect eye_contact --device npu
+lse-ui --effect aesthetic_lut --lut classic_chrome
 ```
 
-### 3. Tests & NPU Usage
+**Keybindings:** `1`–`4` toggle effects · `m` mirror · `l` toggle log · `c` clear log · `q` quit
+
+### 4. Tests & NPU Usage
 
 ```bash
 PYTHONPATH=src .ironenv/bin/python -m unittest discover -s tests -v
 python3 scripts/npu_usage.py --watch --interval 0.5
 ```
 
-## TODO
+## Roadmap
 
 ### NPU Runtime & Core Pipeline
 - [x] Self-contained `.ironenv` setup (`mlir_aie`, `llvm-aie`, standalone XRT, `pyxrt`, `xclbinutil`)
@@ -68,12 +90,14 @@ python3 scripts/npu_usage.py --watch --interval 0.5
 - [ ] Custom AIE2 / AIE2p vectorized C++ kernels for image convolutions, resize/warp, and FFT/DSP
 
 ### Video & Camera Effects
-- [x] **Background Blur & Replacement (`background_segmentation`):** MODNet real-time portrait matting for background blur, virtual image replacement, solid color, or matte output (`cpu`, `gpu`, `npu`)
-- [x] **Automatic Framing (`automatic_framing`):** Real-time person/head localization with smooth pan, crop, and zoom tracking (`cpu`, `gpu`, `npu`)
+- [x] **Background Blur & Replacement (`background_segmentation`):** MODNet real-time portrait matting (`cpu`, `gpu`, `npu`)
+- [x] **Automatic Framing (`automatic_framing`):** Real-time person/head localization with smooth pan, crop, and zoom (`cpu`, `gpu`, `npu`)
 - [x] **Eye Contact (`eye_contact`):** Whole-eye + eyelid-aware gaze redirection in Standard & Teleprompter modes (`cpu`, `gpu`, `npu`)
+- [x] **Aesthetic LUT (`aesthetic_lut`):** 3D `.cube` film LUT color grading (`cpu`)
 - [ ] **Creative Filters:** Stylized real-time filters (*Illustrated*, *Animated*, *Watercolor*)
 
 ### Linux Desktop & System Integration
-- [ ] Virtual webcam output (PipeWire / `v4l2loopback`) compatible with OBS, Zoom, Google Meet, Teams, Discord
+- [x] **Studio TUI (`lse` / `lse-ui`):** Interactive Textual studio panel with live streaming, scored multi-effect pipeline planning, and lag telemetry
+- [ ] Virtual webcam output (PipeWire / `v4l2loopback`) compatibility testing across OBS, Zoom, Google Meet, Teams, Discord
+- [ ] Desktop Quick Settings / system tray UI
 - [ ] Support for both built-in laptop webcams and external USB cameras
-- [x] **Studio TUI (`lse` / `lse-ui`):** Interactive Textual studio panel with live camera/virtual-camera streaming, hot-swapped effects, and lag telemetry (`src/linux_studio_effects/tui.py`); desktop Quick Settings / system tray UI still planned

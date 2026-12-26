@@ -19,8 +19,9 @@ from rich.text import Text
 from textual import events, work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
-from textual.containers import Horizontal, VerticalScroll
-from textual.widgets import Button, Checkbox, Footer, Header, Input, RadioButton, RadioSet, RichLog, Static
+from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.screen import ModalScreen
+from textual.widgets import Button, Checkbox, Footer, Header, Input, LoadingIndicator, RadioButton, RadioSet, RichLog, Static
 
 from .npu import probe_npu
 from .video.effects.aesthetic_lut.cpu import BUILTIN_LUT_PRESETS
@@ -476,6 +477,38 @@ class LightBallPad(Static):
             self.release_mouse()
 
 
+class LoadingModal(ModalScreen[None]):
+    """Non-blocking modal overlay shown while rebuilding the effect graph pipeline."""
+
+    CSS = """
+    LoadingModal {
+        align: center middle;
+        background: $background 60%;
+    }
+    #loading_box {
+        width: 52;
+        height: 9;
+        padding: 1 2;
+        border: round $accent;
+        background: $surface;
+        align: center middle;
+    }
+    #loading_msg {
+        text-align: center;
+        margin-bottom: 1;
+    }
+    """
+
+    def __init__(self, message: str) -> None:
+        super().__init__()
+        self._message = message
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="loading_box"):
+            yield Static(Text.from_markup(f"[bold cyan]{self._message}[/]"), id="loading_msg")
+            yield LoadingIndicator()
+
+
 class StudioEffectsApp(App[None]):
     """Interactive Textual studio control UI for LinuxStudioEffects."""
 
@@ -635,6 +668,10 @@ class StudioEffectsApp(App[None]):
         self._stream_start_t = time.perf_counter()
         self._update_samples: deque[tuple[float, int]] = deque(maxlen=8)
         self._stats_timer: Any = None
+        self._loading_modal: LoadingModal | None = None
+        self._rebuild_gen: int = 0
+        self._cleanup_lock = threading.Lock()
+        self._cleaned_up: bool = False
 
     def compose(self) -> ComposeResult:
         yield Header()
@@ -865,6 +902,15 @@ class StudioEffectsApp(App[None]):
             ctrl.teardown()
             return
 
+        if self._stop_event.is_set() or self._stream_restart_event.is_set():
+            if cleanup is not None:
+                try:
+                    cleanup()
+                except Exception:
+                    pass
+            ctrl.teardown()
+            return
+
         cfg = PipelineConfig(
             input_device=camera_info.path,
             input_width=mode.width,
@@ -893,11 +939,16 @@ class StudioEffectsApp(App[None]):
         except Exception as exc:
             self.call_from_thread(self._log, f"[red]Pipeline error:[/] {exc}")
         finally:
+            self._pipeline = None
             if cleanup is not None:
                 try:
                     cleanup()
                 except Exception:
                     pass
+            try:
+                ctrl.teardown()
+            except Exception:
+                pass
 
     def _run_offline_loop(self, ctrl: LiveControllerEffect) -> None:
         w, h = self._in_size
@@ -936,6 +987,18 @@ class StudioEffectsApp(App[None]):
         finally:
             ctrl.teardown()
 
+    def _dismiss_loading_modal(self, gen: int | None = None) -> None:
+        if gen is not None and gen != self._rebuild_gen:
+            return
+        modal = self._loading_modal
+        if modal is not None:
+            self._loading_modal = None
+            try:
+                if self.screen is modal:
+                    self.pop_screen()
+            except Exception:
+                pass
+
     def _rebuild_effect(self) -> None:
         self._current_plan = plan_effect_pipeline(self._active_effects, requested_device=self._device)
         self._effect_name = "+".join(self._current_plan.effect_names) or "passthrough"
@@ -943,18 +1006,52 @@ class StudioEffectsApp(App[None]):
         panels = self.query("#pipeline_panel")
         if panels:
             panels.first(Static).update(Text.from_markup(self._pipeline_markup()))
-        if self._controller is None:
+        if self._controller is None or self._stop_event.is_set():
             return
+        self._rebuild_gen += 1
+        gen = self._rebuild_gen
+        msg = f"Rebuilding pipeline: {self._effect_name}..."
+        if self._loading_modal is None:
+            modal = LoadingModal(msg)
+            self._loading_modal = modal
+            self.push_screen(modal)
+        else:
+            try:
+                self._loading_modal.query_one("#loading_msg", Static).update(Text.from_markup(f"[bold cyan]{msg}[/]"))
+            except Exception:
+                pass
+        self._rebuild_effect_worker(gen)
+
+    @work(thread=True, exclusive=True, group="rebuild")
+    def _rebuild_effect_worker(self, gen: int) -> None:
         try:
+            if self._stop_event.is_set() or gen != self._rebuild_gen:
+                return
+            ctrl = self._controller
+            if ctrl is None:
+                return
             new_eff = self._build_current_effect()
-            self._controller.swap_primary(new_eff)
+            if self._stop_event.is_set() or gen != self._rebuild_gen:
+                try:
+                    new_eff.teardown()
+                except Exception:
+                    pass
+                return
+            ctrl.swap_primary(new_eff)
             self._update_samples.clear()
-            panels = self.query("#pipeline_panel")
-            if panels:
-                panels.first(Static).update(Text.from_markup(self._pipeline_markup()))
-            self._log(f"[green]Pipeline updated:[/] {new_eff.name}:{new_eff.active_device.value}")
+            self.call_from_thread(self._after_rebuild_success, new_eff.name, new_eff.active_device.value)
         except Exception as exc:
-            self._log(f"[red]Failed switch:[/] {exc}")
+            if not self._stop_event.is_set():
+                self.call_from_thread(self._log, f"[red]Failed switch:[/] {exc}")
+        finally:
+            if not self._stop_event.is_set():
+                self.call_from_thread(self._dismiss_loading_modal, gen)
+
+    def _after_rebuild_success(self, eff_name: str, dev_name: str) -> None:
+        panels = self.query("#pipeline_panel")
+        if panels:
+            panels.first(Static).update(Text.from_markup(self._pipeline_markup()))
+        self._log(f"[green]Pipeline updated:[/] {eff_name}:{dev_name}")
 
     def _restart_stream(self) -> None:
         self.query_one("#params_readout", Static).update(Text.from_markup(self._params_summary()))
@@ -1136,13 +1233,43 @@ class StudioEffectsApp(App[None]):
         chk = self.query_one(f"#eff_{name}", Checkbox)
         chk.value = not chk.value
 
-    def on_unmount(self) -> None:
+    def _cleanup_resources(self) -> None:
+        with self._cleanup_lock:
+            if self._cleaned_up:
+                return
+            self._cleaned_up = True
         self._stop_event.set()
+        self._stream_restart_event.set()
         if self._stats_timer is not None:
-            self._stats_timer.stop()
+            try:
+                self._stats_timer.stop()
+            except Exception:
+                pass
             self._stats_timer = None
-        if self._pipeline is not None:
-            self._pipeline.stop()
+        pipe = self._pipeline
+        self._pipeline = None
+        if pipe is not None:
+            try:
+                pipe.stop()
+            except Exception:
+                pass
+        ctrl = self._controller
+        self._controller = None
+        if ctrl is not None:
+            try:
+                ctrl.teardown()
+            except Exception:
+                pass
+
+    async def action_quit(self) -> None:
+        self._dismiss_loading_modal()
+        self._cleanup_resources()
+        self.workers.cancel_all()
+        self.exit()
+
+    def on_unmount(self) -> None:
+        self._cleanup_resources()
+        self.workers.cancel_all()
 
 
 def main(argv: list[str] | None = None) -> int:

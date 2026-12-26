@@ -152,7 +152,7 @@ case "${PKG_FORMAT}" in
         pkg_file="linux-studio-effects-${VARIANT}-${VERSION}-1-x86_64.pkg.tar.zst"
         if [ -n "${VERSION}" ] && download_with_progress "${BASE_URL}/${pkg_file}" "${TMP_DIR}/${pkg_file}" "${pkg_file}"; then
             echo "[lse-install] Installing Arch package (${pkg_file})..."
-            pacman -U --noconfirm --ask 4 "${TMP_DIR}/${pkg_file}"
+            pacman -U --noconfirm --ask 4 --overwrite '/opt/lse/*' "${TMP_DIR}/${pkg_file}"
         else
             echo "[lse-install] Arch package unavailable; falling back to standalone .tar.zst..."
             installed_via="tar"

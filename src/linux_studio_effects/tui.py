@@ -816,11 +816,25 @@ class StudioEffectsApp(App[None]):
         if logs:
             logs.first(RichLog).write(msg)
 
+    def _show_loading_modal(self, msg: str) -> None:
+        if self._stop_event.is_set() or not self.is_running:
+            return
+        if self._loading_modal is None:
+            modal = LoadingModal(msg)
+            self._loading_modal = modal
+            self.push_screen(modal)
+        else:
+            try:
+                self._loading_modal.query_one("#loading_msg", Static).update(Text.from_markup(f"[bold cyan]{msg}[/]"))
+            except Exception:
+                pass
+
     def on_mount(self) -> None:
         npu = probe_npu()
         self._log(f"[cyan]NPU probe:[/] available={npu.available} ({npu.reason or 'ready'})")
         self._stats_timer = self.set_interval(0.25, self._refresh_stats)
         if not getattr(self.args, "no_stream", False):
+            self._show_loading_modal("Initializing & compiling pipeline...")
             self._run_stream_worker()
 
     def _refresh_stats(self) -> None:
@@ -868,6 +882,7 @@ class StudioEffectsApp(App[None]):
         try:
             eff = self._build_current_effect()
         except Exception as exc:
+            self.call_from_thread(self._dismiss_loading_modal)
             self.call_from_thread(self._log, f"[red]Init error:[/] {exc}")
             return
         ctrl = LiveControllerEffect(eff, mirror_enabled=self._mirror)
@@ -898,11 +913,13 @@ class StudioEffectsApp(App[None]):
                 log_fn=lambda m: self.call_from_thread(self._log, m),
             )
         except Exception as exc:
+            self.call_from_thread(self._dismiss_loading_modal)
             self.call_from_thread(self._log, f"[red]Loopback error:[/] {exc}")
             ctrl.teardown()
             return
 
         if self._stop_event.is_set() or self._stream_restart_event.is_set():
+            self.call_from_thread(self._dismiss_loading_modal)
             if cleanup is not None:
                 try:
                     cleanup()
@@ -930,13 +947,19 @@ class StudioEffectsApp(App[None]):
             self._log,
             f"[cyan]Streaming[/] {camera_info.path} ({mode.width}x{mode.height} {mode.pixel_format} @ {chosen_fps:g}fps -> {out_fmt}) -> {out_device}",
         )
+        def _on_pipe_stats(st: PipelineStats) -> None:
+            self._last_pipe_stats = st
+            if self._loading_modal is not None and not self._stop_event.is_set():
+                self.call_from_thread(self._dismiss_loading_modal)
+
         try:
             pipe.run(
                 duration_s=self.args.duration or None,
                 stats_interval_s=0.25,
-                on_stats=lambda st: setattr(self, "_last_pipe_stats", st),
+                on_stats=_on_pipe_stats,
             )
         except Exception as exc:
+            self.call_from_thread(self._dismiss_loading_modal)
             self.call_from_thread(self._log, f"[red]Pipeline error:[/] {exc}")
         finally:
             self._pipeline = None
@@ -970,6 +993,7 @@ class StudioEffectsApp(App[None]):
         fps = float(self.args.fps or 30.0)
         ctrl.setup(w, h, fps)
         self._stream_start_t = time.perf_counter()
+        self.call_from_thread(self._dismiss_loading_modal)
         idx = 0
         period = 1.0 / fps
         next_t = time.perf_counter()
@@ -1011,15 +1035,7 @@ class StudioEffectsApp(App[None]):
         self._rebuild_gen += 1
         gen = self._rebuild_gen
         msg = f"Rebuilding pipeline: {self._effect_name}..."
-        if self._loading_modal is None:
-            modal = LoadingModal(msg)
-            self._loading_modal = modal
-            self.push_screen(modal)
-        else:
-            try:
-                self._loading_modal.query_one("#loading_msg", Static).update(Text.from_markup(f"[bold cyan]{msg}[/]"))
-            except Exception:
-                pass
+        self._show_loading_modal(msg)
         self._rebuild_effect_worker(gen)
 
     @work(thread=True, exclusive=True, group="rebuild")

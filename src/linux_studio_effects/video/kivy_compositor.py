@@ -281,7 +281,7 @@ class KivyOffscreenCompositor:
         *,
         mode: str,
         blur_strength: float = 0.6,
-        blur_passes: tuple[int, int, int] = (3, 6, 12),
+        blur_passes: tuple[int, int, int] = (2, 3, 6),
         bg_channels: np.ndarray | None = None,
         bg_color: tuple[int, int, int] = (0, 0, 0),
         alpha_blend: float = 1.0,
@@ -308,6 +308,7 @@ class KivyOffscreenCompositor:
             alpha_soft_tex = self._gaussian_blur_gl("bg_alpha_soft", alpha_tex, hw1, hh1, passes=2, float16=True)
 
             if mode == "blur":
+                bg_lvl = min(max(float(blur_strength), 0.0), 1.0) * 3.0
                 hw2, hh2 = max(4, hw1 // 2), max(4, hh1 // 2)
                 l3_div = 8 if blur_strength > 1.25 else 4
                 hw3, hh3 = max(4, hw2 // l3_div), max(4, hh2 // l3_div)
@@ -320,16 +321,22 @@ class KivyOffscreenCompositor:
 
                 l1_tex = self._gaussian_blur_gl("bg_l1", p_fbo.texture, hw1, hh1, passes=blur_passes[0], float16=True)
 
-                ds2_fbo, ds2_rect, _ = self._gl.get_fbo("bg_ds2", hw2, hh2, _load_shader("passthrough"), float16=True)
-                ds2_rect.texture = l1_tex
-                ds2_fbo.draw()
-                l2_tex = self._gaussian_blur_gl("bg_l2", ds2_fbo.texture, hw2, hh2, passes=blur_passes[1], float16=True)
+                if bg_lvl > 1.0:
+                    ds2_fbo, ds2_rect, _ = self._gl.get_fbo("bg_ds2", hw2, hh2, _load_shader("passthrough"), float16=True)
+                    ds2_rect.texture = l1_tex
+                    ds2_fbo.draw()
+                    l2_tex = self._gaussian_blur_gl("bg_l2", ds2_fbo.texture, hw2, hh2, passes=blur_passes[1], float16=True)
+                else:
+                    l2_tex = l1_tex
 
-                ds3_fbo, ds3_rect, _ = self._gl.get_fbo("bg_ds3", hw3, hh3, _load_shader("passthrough"), float16=True)
-                ds3_rect.texture = l2_tex
-                ds3_fbo.draw()
-                l3_passes = max(blur_passes[2], int(round(blur_passes[2] * max(1.0, blur_strength))))
-                l3_tex = self._gaussian_blur_gl("bg_l3", ds3_fbo.texture, hw3, hh3, passes=l3_passes, float16=True)
+                if bg_lvl > 2.0:
+                    ds3_fbo, ds3_rect, _ = self._gl.get_fbo("bg_ds3", hw3, hh3, _load_shader("passthrough"), float16=True)
+                    ds3_rect.texture = l2_tex
+                    ds3_fbo.draw()
+                    l3_passes = max(blur_passes[2], int(round(blur_passes[2] * max(1.0, blur_strength))))
+                    l3_tex = self._gaussian_blur_gl("bg_l3", ds3_fbo.texture, hw3, hh3, passes=l3_passes, float16=True)
+                else:
+                    l3_tex = l2_tex
 
                 c_fbo, c_rect, c_binds = self._gl.get_fbo("bg_comp_blur", w, h, _load_shader("bg_blur_composite"), extra_bindings=4)
                 c_binds[0].texture = l1_tex

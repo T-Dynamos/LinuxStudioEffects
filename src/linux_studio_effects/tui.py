@@ -45,6 +45,13 @@ from .video.pixels import NATIVE_PIXEL_FORMATS
 from .video.io.v4l2 import create_loopback_device
 
 
+_BLUR_QUALITY_LEVELS: tuple[tuple[str, tuple[int, int, int]], ...] = (
+    ("low", (1, 2, 4)),
+    ("med", (2, 3, 6)),
+    ("high", (3, 6, 12)),
+)
+
+
 def _parse_size(value: str) -> tuple[int, int]:
     try:
         width, height = (int(part) for part in value.lower().split("x", 1))
@@ -652,6 +659,7 @@ class StudioEffectsApp(App[None]):
         self._color_preset: str = getattr(args, "light_color_preset", "warm_white")
         self._intensity: float = float(args.light_intensity) if args.light_intensity is not None else 2.25
         self._blur_strength: float = float(args.blur_strength)
+        self._blur_quality_idx: int = 1  # "med" -> (2, 3, 6)
         self._dof_range: float = float(args.dof_range)
         self._bg_mode: str = getattr(args, "bg_mode", "blur")
         self._max_zoom: float = float(getattr(args, "max_zoom", 2.0))
@@ -713,6 +721,10 @@ class StudioEffectsApp(App[None]):
                         yield Button("Zoom -", id="zoom_dec")
                         yield Static(f"{self._max_zoom:.2f}x", id="zoom_val", classes="val_badge")
                         yield Button("Zoom +", id="zoom_inc")
+                    with Horizontal(classes="btn_row"):
+                        yield Button("BlurQ -", id="blurq_dec")
+                        yield Static(_BLUR_QUALITY_LEVELS[self._blur_quality_idx][0], id="blur_q_val", classes="val_badge")
+                        yield Button("BlurQ +", id="blurq_inc")
                 with VerticalScroll(classes="control_card"):
                     yield Static("Aesthetic LUT (.cube)", classes="section_title")
                     for row_start in range(0, len(BUILTIN_LUT_PRESETS), 4):
@@ -758,7 +770,7 @@ class StudioEffectsApp(App[None]):
         ms_txt = f"{self._model_size}px" if self._model_size is not None else "preset"
         return (
             f"[bold]{self._device.upper()}[/] · {self._quality} ({ms_txt}) · {self._in_size[0]}x{self._in_size[1]}\n"
-            f"bg={self._bg_mode} blur={self._blur_strength:.2f} zoom<={self._max_zoom:.2f}\n"
+            f"bg={self._bg_mode} blur={self._blur_strength:.2f}({_BLUR_QUALITY_LEVELS[self._blur_quality_idx][0]}) zoom<={self._max_zoom:.2f}\n"
             f"lut={pathlib.Path(self._lut).name}@{self._lut_strength:.2f}\n"
             f"eye={self._eye_mode}@{self._eye_strength:.2f}"
         )
@@ -779,7 +791,12 @@ class StudioEffectsApp(App[None]):
                 local_files_only=self.args.local_only,
             )
             if eff == "background_segmentation":
-                opts.update(mode=self._bg_mode, blur_strength=self._blur_strength, async_matte=use_async)
+                opts.update(
+                    mode=self._bg_mode,
+                    blur_strength=self._blur_strength,
+                    blur_passes=_BLUR_QUALITY_LEVELS[self._blur_quality_idx][1],
+                    async_matte=use_async,
+                )
             else:
                 opts.update(max_zoom=self._max_zoom, async_tracking=use_async)
         elif eff == "aesthetic_lut":
@@ -1169,6 +1186,13 @@ class StudioEffectsApp(App[None]):
             self._update_badge("blur_val", f"{self._blur_strength:.2f}")
             if self._controller and "background_segmentation" in self._active_effects:
                 self._controller.update_params(blur_strength=self._blur_strength)
+        elif bid in ("blurq_dec", "blurq_inc"):
+            self._blur_quality_idx = max(0, min(len(_BLUR_QUALITY_LEVELS) - 1, self._blur_quality_idx + (-1 if bid == "blurq_dec" else 1)))
+            bq_name, bq_passes = _BLUR_QUALITY_LEVELS[self._blur_quality_idx]
+            self._update_badge("blur_q_val", bq_name)
+            if self._controller and "background_segmentation" in self._active_effects:
+                self._controller.update_params(blur_passes=bq_passes)
+                self._log(f"Blur quality -> {bq_name} {bq_passes}")
         elif bid.startswith("bg_"):
             self._bg_mode = bid.removeprefix("bg_")
             self._set_btn_group_active("bg_", bid)

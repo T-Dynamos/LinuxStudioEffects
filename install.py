@@ -235,7 +235,7 @@ def preflight_checks(*, test_only: bool, check_only: bool = False, python_versio
     if v4l2loopback_loaded:
         print("  [OK]   v4l2loopback: kernel module loaded")
     elif v4l2loopback_available:
-        print("  [INFO] v4l2loopback: available (not loaded yet; install.py will load via cam_setup.sh)")
+        print("  [INFO] v4l2loopback: available (not loaded yet; install.py will configure it)")
     else:
         print("  [WARN] v4l2loopback: module not found (install v4l2loopback-dkms for virtual camera output)")
 
@@ -752,18 +752,28 @@ def setup_system_rules(repo_dir: pathlib.Path, preflight: PreflightResult) -> No
             log(f"Installed udev rule {npu_rule}")
 
     v4l2_rule = pathlib.Path("/etc/udev/rules.d/99-v4l2loopback.rules")
-    cam_setup = repo_dir / "cam_setup.sh"
     if preflight.v4l2loopback_available:
-        if not preflight.v4l2loopback_loaded or not v4l2_rule.is_file():
-            if cam_setup.is_file():
-                log("Configuring v4l2loopback virtual camera via cam_setup.sh...")
-                res = subprocess.run(["bash", str(cam_setup)], check=False)
-                if res.returncode != 0:
-                    warn(f"cam_setup.sh exited with code {res.returncode}; you can re-run ./cam_setup.sh later.")
-            else:
-                warn("cam_setup.sh not found; skipping automatic v4l2loopback setup.")
+        if not preflight.v4l2loopback_loaded:
+            modprobe = shutil.which("modprobe") or "/usr/bin/modprobe"
+            log("Loading v4l2loopback kernel module (LinuxStudioEffects Camera)...")
+            res = subprocess.run(
+                [modprobe, "v4l2loopback", "devices=1", "card_label=LinuxStudioEffects Camera", "exclusive_caps=1"],
+                check=False,
+            )
+            if res.returncode != 0:
+                warn(f"modprobe v4l2loopback exited with code {res.returncode}.")
+        if not v4l2_rule.is_file():
+            v4l2_rule.write_text(
+                'KERNEL=="v4l2loopback", TAG+="uaccess"\n'
+                'SUBSYSTEM=="video4linux", KERNEL=="video*", DRIVERS=="v4l2loopback", TAG+="uaccess"\n',
+                encoding="utf-8",
+            )
+            run(["udevadm", "control", "--reload-rules"])
+            if pathlib.Path("/dev/v4l2loopback").exists():
+                run(["udevadm", "trigger", "/dev/v4l2loopback"])
+            log(f"Installed udev rule {v4l2_rule}")
     else:
-        warn("v4l2loopback kernel module not found; install v4l2loopback-dkms and run ./cam_setup.sh.")
+        warn("v4l2loopback kernel module not found; install v4l2loopback-dkms and re-run install.py.")
 
 
 def install_launcher(install_root: pathlib.Path, venv_dir: pathlib.Path, launcher_path: pathlib.Path) -> None:

@@ -57,15 +57,7 @@ sudo python3 install.py
 
 `install.py` provisions a private **Python 3.12** venv at `/opt/lse/.venv` (matching the `ubuntu-24.04` GitHub Actions XRT release build), installs NPU packages + `ryzen-ai-xrt-npu1-linux-x86_64.tar` only when an AMD NPU is detected (otherwise installs the CPU/GPU runtime cleanly), reuses any existing `/opt/lse/` venv and XRT bundle on updates, configures `v4l2loopback`/udev rules, and creates `/usr/bin/lse`. Pass `--xrt-bundle PATH_OR_URL` to use a local tarball or mirror.
 
-### 2. Virtual Camera Setup (`v4l2loopback`)
-
-Create a labeled virtual camera device (`LinuxStudioEffects Camera`) with non-root access:
-
-```bash
-./cam_setup.sh
-```
-
-### 3. Launch Studio TUI (`lse`)
+### 2. Launch Studio TUI (`lse`)
 
 Streams your webcam to `v4l2loopback` with live multi-effect composition, backend/quality/resolution controls, and FPS/latency telemetry:
 
@@ -78,7 +70,7 @@ lse --effect aesthetic_lut --lut classic_chrome
 
 **Keybindings:** `1`–`4` toggle effects · `m` mirror · `l` toggle log · `c` clear log · `q` quit
 
-### 4. Tests & NPU Usage
+### 3. Tests & NPU Usage
 
 ```bash
 PYTHONPATH=src .ironenv/bin/python -m unittest discover -s tests -v

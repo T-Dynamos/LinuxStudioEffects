@@ -13,6 +13,10 @@ All compositing effects render through an offscreen Kivy FBO / GLSL shader pipel
 
 For NPU offload details, see [MODNet NPU Offload](src/linux_studio_effects/models/modnet/NPU_OFFLOAD.md).
 
+## Audio
+
+LinuxStudioEffects focuses strictly on video/camera effects. For real-time microphone noise suppression, echo/reverb reduction, gating, compression, and other audio effects on Linux (PipeWire), use **[EasyEffects](https://github.com/wwmm/easyeffects)**.
+
 ## Benchmarks
 
 ![Backend Benchmark](scripts/benchmark_backends.png)
@@ -60,7 +64,7 @@ python3 scripts/npu_usage.py --watch --interval 0.5
 - [x] Self-contained `.ironenv` setup (`mlir_aie`, `llvm-aie`, standalone XRT, `pyxrt`, `xclbinutil`)
 - [x] `/dev/accel/accel*` & `amdxdna` preflight detection and NPU smoke test
 - [ ] Validate across NPU generations (Phoenix/Hawk Point NPU1, Strix Point/Krackan NPU2)
-- [ ] Zero-copy / persistent DMA ring buffer pipeline for real-time video & audio frames
+- [ ] Zero-copy / persistent DMA ring buffer pipeline for real-time video frames
 - [ ] Custom AIE2 / AIE2p vectorized C++ kernels for image convolutions, resize/warp, and FFT/DSP
 
 ### Video & Camera Effects
@@ -69,11 +73,7 @@ python3 scripts/npu_usage.py --watch --interval 0.5
 - [x] **Eye Contact (`eye_contact`):** Whole-eye + eyelid-aware gaze redirection in Standard & Teleprompter modes (`cpu`, `gpu`, `npu`)
 - [ ] **Creative Filters:** Stylized real-time filters (*Illustrated*, *Animated*, *Watercolor*)
 
-### Audio Effects
-- [ ] **Voice Focus:** Real-time microphone noise suppression and voice isolation on the NPU
-
 ### Linux Desktop & System Integration
 - [ ] Virtual webcam output (PipeWire / `v4l2loopback`) compatible with OBS, Zoom, Google Meet, Teams, Discord
-- [ ] Virtual microphone filter node (PipeWire audio filter chain)
 - [ ] Support for both built-in laptop webcams and external USB cameras
 - [x] **Studio TUI (`lse` / `lse-ui`):** Interactive Textual studio panel with live camera/virtual-camera streaming, hot-swapped effects, and lag telemetry (`src/linux_studio_effects/tui.py`); desktop Quick Settings / system tray UI still planned

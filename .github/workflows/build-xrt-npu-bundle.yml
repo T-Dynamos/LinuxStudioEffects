@@ -110,7 +110,7 @@ jobs:
           sha256sum "$RUNNER_TEMP/$BUNDLE_NAME.tar" > "$RUNNER_TEMP/$BUNDLE_NAME.tar.sha256"
 
       - name: Upload XRT bundle artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ryzen-ai-xrt-npu1-linux-x86_64
           path: |
@@ -141,11 +141,11 @@ jobs:
         variant: [npu, no_npu]
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Download XRT bundle artifact
         if: matrix.variant == 'npu'
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: ryzen-ai-xrt-npu1-linux-x86_64
           path: ${{ runner.temp }}/xrt-bundle
@@ -178,7 +178,7 @@ jobs:
             "${RUNNER_TEMP}/lse-dist"
 
       - name: Upload package artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: lse-${{ matrix.variant }}-linux-x86_64
           path: |

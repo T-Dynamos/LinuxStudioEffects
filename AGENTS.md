@@ -44,7 +44,7 @@
 ## NPU and XRT
 
 - NPU execution uses MLIR-AIE / IRON with the standalone XRT bundle installed
-  by `install.py` into `/opt/lse/.venv/xrt` (or `.ironenv/xrt` for local dev); the expected runtime is XRT, not
+  by `scripts/build_bundle.py` into `/opt/lse/.venv/xrt` (or `.ironenv/xrt` for local dev); the expected runtime is XRT, not
   HRX or system XRT. The setup script's default bundle path is documented in
   `README.md` and can be overridden with `--xrt-bundle`.
 - Use `aie.iron` tensors and `aie.utils.DefaultNPURuntime` as the existing NPU

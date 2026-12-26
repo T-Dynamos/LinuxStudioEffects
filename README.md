@@ -60,7 +60,7 @@ Native distro packages are also attached to every release for both `npu` and `cp
 - **Fedora / RHEL / openSUSE:** `linux-studio-effects-<variant>-<ver>-1.x86_64.rpm` (`sudo dnf install ./linux-studio-effects-*.rpm`)
 - **Arch Linux:** `linux-studio-effects-<variant>-<ver>-1-x86_64.pkg.tar.zst` (`sudo pacman -U ./linux-studio-effects-*.pkg.tar.zst`)
 
-To build from a local checkout instead (requires `uv`), use `sudo python3 install.py` or `python3 scripts/build_bundle.py`.
+To build bundles locally instead (requires `uv`), use `python3 scripts/build_bundle.py`.
 
 ### 2. Launch Studio TUI (`lse`)
 

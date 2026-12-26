@@ -23,13 +23,24 @@ class NpuStatus:
 
 def probe_npu() -> NpuStatus:
     """Probe hardware, amdxdna kernel driver, and active IRON NPU tensor allocation."""
-    import aie.iron as iron
-    from aie.utils import probe
-    from aie.utils.hostruntime.tensor_class import NpuTensor
+    backend = os.environ.get("NPU_RUNTIME", "xrt")
+    try:
+        import aie.iron as iron
+        from aie.utils import probe
+        from aie.utils.hostruntime.tensor_class import NpuTensor
+    except ImportError as exc:
+        return NpuStatus(
+            available=False,
+            hardware_detail="unknown",
+            driver_detail="unknown",
+            device_name="none",
+            backend=backend,
+            tensor_type="none",
+            reason=f"NPU runtime (mlir_aie) not installed: {exc}",
+        )
 
     hw = probe.check_hardware()
     drv = probe.check_driver()
-    backend = os.environ.get("NPU_RUNTIME", "xrt")
 
     if not hw.ok:
         return NpuStatus(

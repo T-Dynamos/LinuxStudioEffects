@@ -45,8 +45,9 @@ jobs:
           PB_INC="$(python3 -c 'import pybind11; print(pybind11.get_include())')"
           PB_CMAKE="$(python3 -c 'import pybind11; print(pybind11.get_cmake_dir())')"
           sudo rm -rf /usr/include/pybind11 /usr/share/cmake/pybind11
-          sudo cp -a "$PB_INC" /usr/include/pybind11
+          sudo cp -a "$PB_INC/pybind11" /usr/include/pybind11
           sudo cp -a "$PB_CMAKE" /usr/share/cmake/pybind11
+          test -f /usr/include/pybind11/pybind11.h
           python3 -c "import pybind11; print('Using pybind11', pybind11.__version__)"
 
       - name: Configure and build XRT userspace

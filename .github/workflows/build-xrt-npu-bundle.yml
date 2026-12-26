@@ -75,8 +75,17 @@ jobs:
       - name: Build AMD XDNA userspace plugin
         run: |
           cd "$XDNA_SRC/build"
-          PKG_CONFIG_PATH="$XRT_PREFIX/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" \
-            ./build.sh -release -nokmod -j "$(nproc)" -install_prefix "$XRT_PREFIX"
+          for attempt in 1 2 3 4 5; do
+            if PKG_CONFIG_PATH="$XRT_PREFIX/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" \
+              ./build.sh -release -nokmod -j "$(nproc)" -install_prefix "$XRT_PREFIX"; then
+              break
+            fi
+            if [ "$attempt" -eq 5 ]; then
+              exit 1
+            fi
+            echo "Build/download failed (attempt $attempt/5); retrying in 15s..."
+            sleep 15
+          done
           plugin_stage="$XDNA_SRC/build/Release$XRT_PREFIX"
           test -f "$plugin_stage/lib/libxrt_driver_xdna.so.2"
           cp -a "$plugin_stage/." "$XRT_PREFIX/"

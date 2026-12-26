@@ -11,16 +11,43 @@ import shutil
 import subprocess
 import sysconfig
 import tempfile
+import time
 from typing import Any, Callable
 
 import pyxrt
+
+
+def _runlist_exec_wait_poll(rl: Any) -> None:
+    """Execute and wait on a pyxrt.runlist while periodically releasing the GIL."""
+    rl.execute()
+    try:
+        import datetime
+
+        zero = datetime.timedelta(milliseconds=0)
+        # First probe whether wait(timedelta) is supported by this pyxrt binding.
+        status = rl.wait(zero)
+        while "timeout" in str(status).lower():
+            time.sleep(0.001)
+            status = rl.wait(zero)
+        return
+    except TypeError:
+        pass
+    try:
+        status = rl.wait(0)
+        while "timeout" in str(status).lower():
+            time.sleep(0.001)
+            status = rl.wait(0)
+        return
+    except TypeError:
+        pass
+    rl.wait()
 
 
 @lru_cache(maxsize=1)
 def load_runlist_exec_fn() -> Callable[[Any], None] | None:
     """Compile and load a tiny GIL-releasing xrt::runlist execute+wait helper."""
     if not hasattr(pyxrt.runlist, "_pybind11_conduit_v1_"):
-        return None
+        return _runlist_exec_wait_poll
     src_path = Path(__file__).resolve().parent / "kernels" / "xrt_runlist_exec.cc"
     gxx = shutil.which("g++")
     if not src_path.is_file() or gxx is None:

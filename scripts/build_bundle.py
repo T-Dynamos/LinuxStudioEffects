@@ -233,7 +233,7 @@ def build_bundle(
     run([uv, "venv", "--seed", "--python", str(stage_py), str(venv_dir)])
     venv_py = str(venv_dir / "bin" / "python")
 
-    core_pkgs = ["numpy>=2.0,<3.0", "av>=14", "textual", "kivy", "ncnn"]
+    core_pkgs = ["numpy>=2.0,<3.0", "av>=14", "huggingface_hub", "textual", "kivy", "ncnn"]
     if variant == "npu":
         core_pkgs.extend(["ml_dtypes>=0.6.0", "cloudpickle"])
     log(f"Installing core packages for {variant}...")

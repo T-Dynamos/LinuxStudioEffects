@@ -39,7 +39,15 @@ jobs:
           git -C "$XDNA_SRC" submodule update --init --recursive
 
       - name: Install source build dependencies
-        run: sudo bash "$XDNA_SRC/tools/amdxdna_deps.sh"
+        run: |
+          sudo bash "$XDNA_SRC/tools/amdxdna_deps.sh"
+          sudo python3 -m pip install --break-system-packages "pybind11>=2.13.6,<3.0"
+          PB_INC="$(python3 -c 'import pybind11; print(pybind11.get_include())')"
+          PB_CMAKE="$(python3 -c 'import pybind11; print(pybind11.get_cmake_dir())')"
+          sudo rm -rf /usr/include/pybind11 /usr/share/cmake/pybind11
+          sudo cp -a "$PB_INC" /usr/include/pybind11
+          sudo cp -a "$PB_CMAKE" /usr/share/cmake/pybind11
+          python3 -c "import pybind11; print('Using pybind11', pybind11.__version__)"
 
       - name: Configure and build XRT userspace
         run: |
@@ -108,6 +116,8 @@ jobs:
           tar --format=posix --owner=0 --group=0 --numeric-owner \
             -cf "$RUNNER_TEMP/$BUNDLE_NAME.tar" -C "$RUNNER_TEMP" "$BUNDLE_NAME"
           sha256sum "$RUNNER_TEMP/$BUNDLE_NAME.tar" > "$RUNNER_TEMP/$BUNDLE_NAME.tar.sha256"
+          LD_LIBRARY_PATH="$XRT_PREFIX/lib" PYTHONPATH="$XRT_PREFIX/python" \
+            python3 -c "import pyxrt; assert hasattr(pyxrt.runlist, '_pybind11_conduit_v1_'), 'missing _pybind11_conduit_v1_'; print('pyxrt conduit verified!')"
 
       - name: Upload XRT bundle artifact
         uses: actions/upload-artifact@v7

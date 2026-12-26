@@ -78,7 +78,9 @@ jobs:
           for elf in "$XRT_PREFIX/bin/unwrapped"/* "$XRT_PREFIX/lib"/*.so*; do
             [[ -f "$elf" ]] || continue
             while IFS= read -r library; do
-              [[ -f "$library" ]] && cp -L -- "$library" "$XRT_PREFIX/lib/"
+              [[ -f "$library" ]] || continue
+              dst="$XRT_PREFIX/lib/$(basename "$library")"
+              [[ "$(realpath "$library")" != "$(realpath -m "$dst")" ]] && cp -L -- "$library" "$dst"
             done < <(LD_LIBRARY_PATH="$XRT_PREFIX/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
               ldd "$elf" 2>/dev/null | awk '$1 ~ /^libboost_/ && $2 == "=>" && $3 ~ /^\// {print $3}')
           done

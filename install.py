@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Self-contained IRON / MLIR-AIE setup with a bundled standalone XRT runtime."""
+"""System installer for LinuxStudioEffects (/opt/lse + /usr/bin/lse)."""
 
 from __future__ import annotations
 
@@ -18,9 +18,12 @@ import tarfile
 import tempfile
 import urllib.error
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
-SUPPORTED_PY_MINORS = (14,)
+DEFAULT_PYTHON_VERSION = "3.12"
+SUPPORTED_PY_MINORS = (12, 13, 14)
+DEFAULT_INSTALL_ROOT = pathlib.Path("/opt/lse")
+DEFAULT_LAUNCHER_PATH = pathlib.Path("/usr/bin/lse")
 MLIR_AIE_LATEST_WHEELS = "https://github.com/Xilinx/mlir-aie/releases/expanded_assets/latest-wheels-5"
 MLIR_AIE_RELEASE_URL = "https://github.com/Xilinx/mlir-aie/releases"
 MLIR_AIE_RAW_URL = "https://raw.githubusercontent.com/Xilinx/mlir-aie"
@@ -45,6 +48,10 @@ class PreflightResult:
     npu2: int
     python_spec: str
     use_uv: bool
+    npu_available: bool = False
+    video_nodes: list[str] = field(default_factory=list)
+    v4l2loopback_available: bool = False
+    v4l2loopback_loaded: bool = False
 
 
 def log(msg: str) -> None:
@@ -119,63 +126,69 @@ def read_sysfs_attr(device_dir: pathlib.Path, name: str) -> str:
         return ""
 
 
-def find_compatible_python() -> str | None:
-    """Locate CPython 3.14, which matches the XRT bundle's pyxrt binding."""
-    cur_major, cur_minor = sys.version_info[:2]
-    if cur_major == 3 and cur_minor in SUPPORTED_PY_MINORS:
-        return sys.executable
-    for minor in SUPPORTED_PY_MINORS:
-        for name in (f"python3.{minor}", "python3"):
-            found = shutil.which(name)
-            if not found:
-                continue
-            try:
-                out = subprocess.check_output(
-                    [found, "-c", "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')"],
-                    text=True,
-                ).strip()
-            except (OSError, subprocess.SubprocessError):
-                continue
-            if out == f"3.{minor}":
-                return found
+def find_compatible_python(preferred: str = DEFAULT_PYTHON_VERSION) -> str | None:
+    """Locate a compatible CPython interpreter matching the project's venv version."""
+    for name in (f"python{preferred}", *(f"python3.{m}" for m in SUPPORTED_PY_MINORS)):
+        found = shutil.which(name)
+        if not found:
+            continue
+        try:
+            out = subprocess.check_output(
+                [found, "-c", "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')"],
+                text=True,
+            ).strip()
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if out == preferred:
+            return found
     return None
 
 
-def preflight_checks(*, test_only: bool) -> PreflightResult:
-    """Detect NPU device nodes, kernel driver, permissions, and build tools before setup."""
-    print("[preflight] Checking host OS, NPU device, permissions, and toolchain...")
+def require_superuser(*, check_only: bool) -> None:
+    """Ensure system-wide installation into /opt/lse and /usr/bin/lse runs as root."""
+    if not check_only and os.geteuid() != 0:
+        die(
+            "install.py installs into /opt/lse/ and /usr/bin/lse and must be run as superuser.\n"
+            "  Run: sudo python3 install.py"
+        )
+
+
+def preflight_checks(*, test_only: bool, check_only: bool = False, python_version: str = DEFAULT_PYTHON_VERSION) -> PreflightResult:
+    """Detect NPU device nodes, kernel driver, permissions, and required host packages."""
+    print("[preflight] Checking host OS, required packages, NPU device, and permissions...")
 
     if platform.system() != "Linux" or platform.machine() != "x86_64":
         die(f"Unsupported platform: {platform.system()} {platform.machine()} (requires Linux x86_64)")
     print(f"  [OK]   Platform: {platform.system()} {platform.machine()} (kernel {platform.release()})")
 
+    missing_pkgs: list[str] = []
+    if shutil.which("python3") is None:
+        missing_pkgs.append("python3")
+    if shutil.which("uv") is None:
+        missing_pkgs.append("uv")
+    if shutil.which("curl") is None:
+        missing_pkgs.append("curl")
+    if missing_pkgs:
+        print(f"  [FAIL] Missing required host package(s): {', '.join(missing_pkgs)}")
+        die(
+            f"Install missing required package(s) first: {', '.join(missing_pkgs)}\n"
+            "  - Arch Linux:     sudo pacman -S python uv curl\n"
+            "  - Ubuntu/Debian:  sudo apt install python3 curl && curl -LsSf https://astral.sh/uv/install.sh | sh\n"
+            "  - Fedora:         sudo dnf install python3 uv curl"
+        )
+    print("  [OK]   Required packages: python3, uv, curl")
+
+    use_uv = True
+    py_bin = find_compatible_python(python_version)
+    if py_bin:
+        python_spec = py_bin
+        py_ver = subprocess.check_output([py_bin, "-c", "import sys; print(sys.version.split()[0])"], text=True).strip()
+        print(f"  [OK]   Python: {py_ver} at {py_bin} (uv available)")
+    else:
+        python_spec = python_version
+        print(f"  [OK]   Python: uv will provision CPython {python_version} for the project venv")
+
     nodes = sorted(glob.glob("/dev/accel/accel*"))
-    if not nodes:
-        print("  [FAIL] Device node: no /dev/accel/accel* found")
-        die(
-            "No NPU accel device found.\n"
-            "  Check that:\n"
-            "  1. Linux kernel >= 6.14 is running (with in-tree amdxdna driver).\n"
-            "  2. The NPU/IPU is enabled in BIOS.\n"
-            "  3. 'amdxdna' kernel module is loaded (lsmod | grep amdxdna)."
-        )
-
-    rw_nodes = [n for n in nodes if os.access(n, os.R_OK | os.W_OK)]
-    if not rw_nodes:
-        st = os.stat(nodes[0])
-        mode = stat.S_IMODE(st.st_mode)
-        print(f"  [FAIL] Permissions: {nodes[0]} (mode {oct(mode)}) is not read/write for user {os.environ.get('USER', '')}")
-        die(
-            "Current user lacks read/write permission on /dev/accel/accel*.\n"
-            "Run this one-time sudo setup, then log out and back in:\n"
-            "  sudo groupadd -f render\n"
-            "  sudo usermod -aG render \"$USER\"\n"
-            "  echo 'SUBSYSTEM==\"accel\", KERNEL==\"accel*\", GROUP=\"render\", MODE=\"0660\"' "
-            "| sudo tee /etc/udev/rules.d/99-amdxdna.rules\n"
-            "  sudo udevadm control --reload-rules && sudo udevadm trigger --subsystem-match=accel --action=add"
-        )
-    print(f"  [OK]   Device node: {', '.join(rw_nodes)} (rw accessible)")
-
     driver_bound = pathlib.Path("/sys/module/amdxdna").exists()
     vbnv = ""
     fw_version = ""
@@ -187,37 +200,69 @@ def preflight_checks(*, test_only: bool) -> PreflightResult:
         vbnv = vbnv or read_sysfs_attr(p, "vbnv")
         fw_version = fw_version or read_sysfs_attr(p, "fw_version")
 
-    if not driver_bound:
-        print("  [FAIL] Kernel driver: amdxdna module not bound to accel device")
-        die("amdxdna kernel driver is not loaded/bound. Try 'sudo modprobe amdxdna'.")
-    print(
-        f"  [OK]   Kernel driver: amdxdna bound"
-        + (f", model={vbnv}" if vbnv else "")
-        + (f", firmware={fw_version}" if fw_version else "")
-    )
+    rw_nodes = [n for n in nodes if os.access(n, os.R_OK | os.W_OK)]
+    npu_available = bool(nodes and driver_bound)
+    if npu_available:
+        print(f"  [OK]   NPU device: {', '.join(rw_nodes or nodes)}")
+        print(
+            "  [OK]   Kernel driver: amdxdna bound"
+            + (f", model={vbnv}" if vbnv else "")
+            + (f", firmware={fw_version}" if fw_version else "")
+        )
+        if not rw_nodes and not check_only:
+            warn(
+                f"{nodes[0]} is not read/write; install.py will ensure /etc/udev/rules.d/99-amdxdna.rules "
+                "and you should add your user to the 'render' group."
+            )
+    else:
+        print("  [INFO] NPU not detected (no /dev/accel/accel* with amdxdna) -> CPU/GPU-only install")
 
     npu2 = 1 if re.search(r"RyzenAI-npu[456]", vbnv) else 0
 
-    use_uv = shutil.which("uv") is not None
-    py_bin = find_compatible_python()
-    if py_bin:
-        python_spec = py_bin
-        py_ver = subprocess.check_output([py_bin, "-c", "import sys; print(sys.version.split()[0])"], text=True).strip()
-        print(f"  [OK]   Python: {py_ver} at {py_bin}" + (" (uv available)" if use_uv else ""))
-    elif use_uv:
-        python_spec = "3.14"
-        print("  [OK]   Python: no system Python 3.14 found; uv will provision 3.14")
+    # Check V4L2 camera devices and v4l2loopback availability
+    video_nodes = sorted(glob.glob("/dev/video*"))
+    if video_nodes:
+        print(f"  [OK]   V4L2 devices: {', '.join(video_nodes)}")
     else:
-        print("  [FAIL] Python: need Python 3.14 or 'uv'")
-        die("Install Python 3.14 or 'uv' (https://docs.astral.sh/uv/).")
+        print("  [WARN] No /dev/video* devices found (connect a webcam for live streaming)")
+
+    v4l2loopback_loaded = pathlib.Path("/sys/module/v4l2loopback").exists()
+    modinfo = shutil.which("modinfo")
+    v4l2loopback_available = v4l2loopback_loaded or (
+        modinfo is not None
+        and subprocess.run([modinfo, "v4l2loopback"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False).returncode == 0
+    )
+    if v4l2loopback_loaded:
+        print("  [OK]   v4l2loopback: kernel module loaded")
+    elif v4l2loopback_available:
+        print("  [INFO] v4l2loopback: available (not loaded yet; install.py will load via cam_setup.sh)")
+    else:
+        print("  [WARN] v4l2loopback: module not found (install v4l2loopback-dkms for virtual camera output)")
+
+    udev_v4l2 = pathlib.Path("/etc/udev/rules.d/99-v4l2loopback.rules").is_file()
+    if udev_v4l2:
+        print("  [OK]   udev: 99-v4l2loopback.rules present")
+    else:
+        print("  [INFO] udev: 99-v4l2loopback.rules not found")
+
+    if npu_available:
+        udev_npu = pathlib.Path("/etc/udev/rules.d/99-amdxdna.rules").is_file()
+        if udev_npu:
+            print("  [OK]   udev: 99-amdxdna.rules present")
+        else:
+            print("  [INFO] udev: 99-amdxdna.rules not found")
 
     return PreflightResult(
-        accel_nodes=rw_nodes,
+        accel_nodes=rw_nodes or nodes,
         vbnv=vbnv,
         fw_version=fw_version,
         npu2=npu2,
         python_spec=python_spec,
         use_uv=use_uv,
+        npu_available=npu_available,
+        video_nodes=video_nodes,
+        v4l2loopback_available=v4l2loopback_available,
+        v4l2loopback_loaded=v4l2loopback_loaded,
     )
 
 
@@ -267,26 +312,37 @@ def install_python_toolchain(
     preflight: PreflightResult,
     *,
     channel: str,
+    repo_dir: pathlib.Path,
 ) -> None:
-    """Install core Python/MLIR-AIE wheels and PyAV without cloning Xilinx/mlir-aie."""
-    log("Installing Python runtime packages, mlir_aie, and llvm-aie...")
-    pip_install(venv_dir, preflight, ["-U", "pip", "numpy>=2.5.3,<3.0", "ml_dtypes>=0.6.0", "cloudpickle", "av>=14"])
+    """Install core Python/UI packages, optional NPU toolchain, and linux-studio-effects."""
+    core_pkgs = ["-U", "pip", "numpy>=2.0,<3.0", "av>=14", "textual", "kivy", "ncnn"]
+    if preflight.npu_available:
+        core_pkgs.extend(["ml_dtypes>=0.6.0", "cloudpickle"])
+    log("Installing Python runtime and UI dependencies...")
+    pip_install(venv_dir, preflight, core_pkgs)
 
-    if channel == "latest":
-        pip_install(venv_dir, preflight, ["-U", "--pre", "mlir_aie", "-f", MLIR_AIE_LATEST_WHEELS])
-        pip_install(venv_dir, preflight, ["-U", "--pre", "llvm-aie", "-f", LLVM_AIE_NIGHTLY])
+    if preflight.npu_available:
+        log("NPU detected: installing mlir_aie and llvm-aie...")
+        if channel == "latest":
+            pip_install(venv_dir, preflight, ["-U", "--pre", "mlir_aie", "-f", MLIR_AIE_LATEST_WHEELS])
+            pip_install(venv_dir, preflight, ["-U", "--pre", "llvm-aie", "-f", LLVM_AIE_NIGHTLY])
+        else:
+            target_ref = resolve_latest_mlir_aie_release_tag()
+            ver = target_ref.lstrip("v")
+            pip_install(
+                venv_dir,
+                preflight,
+                ["-U", f"mlir_aie=={ver}", "-f", f"{MLIR_AIE_RELEASE_URL}/expanded_assets/{target_ref}"],
+            )
+            with tempfile.TemporaryDirectory() as tmpdir:
+                req_path = pathlib.Path(tmpdir) / "peano-requirements.txt"
+                fetch_to_file(f"{MLIR_AIE_RAW_URL}/{target_ref}/utils/peano-requirements.txt", req_path, timeout=30)
+                pip_install(venv_dir, preflight, ["-U", "-r", str(req_path)])
     else:
-        target_ref = resolve_latest_mlir_aie_release_tag()
-        ver = target_ref.lstrip("v")
-        pip_install(
-            venv_dir,
-            preflight,
-            ["-U", f"mlir_aie=={ver}", "-f", f"{MLIR_AIE_RELEASE_URL}/expanded_assets/{target_ref}"],
-        )
-        with tempfile.TemporaryDirectory() as tmpdir:
-            req_path = pathlib.Path(tmpdir) / "peano-requirements.txt"
-            fetch_to_file(f"{MLIR_AIE_RAW_URL}/{target_ref}/utils/peano-requirements.txt", req_path, timeout=30)
-            pip_install(venv_dir, preflight, ["-U", "-r", str(req_path)])
+        log("No NPU detected: skipping mlir_aie and llvm-aie.")
+
+    log(f"Installing linux-studio-effects from {repo_dir}...")
+    pip_install(venv_dir, preflight, ["-U", "--no-deps", str(repo_dir)])
 
 
 def sha256_file(path: pathlib.Path) -> str:
@@ -307,11 +363,28 @@ def read_sha256(path: pathlib.Path) -> str | None:
     return parts[0].lower() if parts else None
 
 
-def install_xrt_runtime(venv_dir: pathlib.Path, bundle_source: str | pathlib.Path) -> pathlib.Path:
+def is_xrt_runtime_ready(venv_dir: pathlib.Path) -> bool:
+    """Return True if an already-installed standalone XRT runtime looks complete."""
+    xrt_dir = venv_dir / "xrt"
+    required = (
+        xrt_dir / "setup.sh",
+        xrt_dir / "bin" / "xclbinutil",
+        xrt_dir / "bin" / "xrt-smi",
+        xrt_dir / "lib" / "libxrt_core.so",
+        xrt_dir / "lib" / "libxrt_driver_xdna.so.2",
+    )
+    return all(p.exists() for p in required) and bool(list((xrt_dir / "python").glob("pyxrt*.so")))
+
+
+def install_xrt_runtime(venv_dir: pathlib.Path, bundle_source: str | pathlib.Path, *, force: bool = False) -> pathlib.Path:
     """Verify and unpack the standalone XRT + AMD XDNA bundle into the venv."""
     source_text = str(bundle_source)
     is_url = source_text.startswith(("https://", "http://"))
     xrt_dir = venv_dir / "xrt"
+
+    if not force and is_xrt_runtime_ready(venv_dir):
+        log(f"Reusing existing standalone XRT runtime at {xrt_dir} (pass --force-xrt to reinstall)")
+        return xrt_dir
 
     with tempfile.TemporaryDirectory() as temporary:
         temp_dir = pathlib.Path(temporary)
@@ -371,12 +444,19 @@ def install_xrt_runtime(venv_dir: pathlib.Path, bundle_source: str | pathlib.Pat
     if stale_hrx.exists():
         shutil.rmtree(stale_hrx)
 
+    pyxrt_sos = sorted((xrt_dir / "python").glob("pyxrt*.so"))
+    m = re.search(r"cpython-(\d)(\d+)", pyxrt_sos[0].name) if pyxrt_sos else None
     py_version = subprocess.check_output(
         [str(venv_dir / "bin" / "python"), "-c", "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')"],
         text=True,
     ).strip()
-    if py_version != "3.14":
-        die(f"Bundled pyxrt targets CPython 3.14, but the environment uses Python {py_version}")
+    if m is not None:
+        bundle_py = f"{m.group(1)}.{m.group(2)}"
+        if py_version != bundle_py:
+            die(
+                f"Bundled {pyxrt_sos[0].name} targets CPython {bundle_py}, "
+                f"but {venv_dir} uses Python {py_version}. Re-run with --python {bundle_py} --recreate."
+            )
 
     env = os.environ.copy()
     env["XILINX_XRT"] = str(xrt_dir)
@@ -661,12 +741,70 @@ python3 "{jit_script}"
     log("All NPU tests passed!")
 
 
-def parse_args() -> argparse.Namespace:
-    script_dir = pathlib.Path(__file__).resolve().parent
-    parser = argparse.ArgumentParser(
-        description="Set up a self-contained IRON / MLIR-AIE environment in .ironenv and test it on the NPU."
+def setup_system_rules(repo_dir: pathlib.Path, preflight: PreflightResult) -> None:
+    """Configure udev rules and v4l2loopback camera setup without breaking existing setups."""
+    if preflight.npu_available:
+        npu_rule = pathlib.Path("/etc/udev/rules.d/99-amdxdna.rules")
+        if not npu_rule.is_file():
+            npu_rule.write_text('SUBSYSTEM=="accel", KERNEL=="accel*", GROUP="render", MODE="0660"\n', encoding="utf-8")
+            run(["udevadm", "control", "--reload-rules"])
+            run(["udevadm", "trigger", "--subsystem-match=accel", "--action=add"])
+            log(f"Installed udev rule {npu_rule}")
+
+    v4l2_rule = pathlib.Path("/etc/udev/rules.d/99-v4l2loopback.rules")
+    cam_setup = repo_dir / "cam_setup.sh"
+    if preflight.v4l2loopback_available:
+        if not preflight.v4l2loopback_loaded or not v4l2_rule.is_file():
+            if cam_setup.is_file():
+                log("Configuring v4l2loopback virtual camera via cam_setup.sh...")
+                res = subprocess.run(["bash", str(cam_setup)], check=False)
+                if res.returncode != 0:
+                    warn(f"cam_setup.sh exited with code {res.returncode}; you can re-run ./cam_setup.sh later.")
+            else:
+                warn("cam_setup.sh not found; skipping automatic v4l2loopback setup.")
+    else:
+        warn("v4l2loopback kernel module not found; install v4l2loopback-dkms and run ./cam_setup.sh.")
+
+
+def install_launcher(install_root: pathlib.Path, venv_dir: pathlib.Path, launcher_path: pathlib.Path) -> None:
+    """Install /usr/bin/lse wrapper and ensure /opt/lse is readable by non-root users."""
+    launcher_path.parent.mkdir(parents=True, exist_ok=True)
+    launcher_path.write_text(
+        f"""#!/usr/bin/env bash
+set -euo pipefail
+if [ -f "{venv_dir / 'iron_env.sh'}" ]; then
+    . "{venv_dir / 'iron_env.sh'}"
+fi
+exec "{venv_dir / 'bin' / 'python'}" -m linux_studio_effects.tui "$@"
+""",
+        encoding="utf-8",
     )
-    parser.add_argument("--venv", type=pathlib.Path, default=script_dir / ".ironenv", help="Target venv directory")
+    os.chmod(launcher_path, 0o755)
+    run(["chmod", "-R", "a+rX", str(install_root)])
+    log(f"Installed launcher binary at {launcher_path}")
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Install LinuxStudioEffects, its private Python venv, and standalone XRT into /opt/lse with /usr/bin/lse."
+    )
+    parser.add_argument(
+        "--install-dir",
+        type=pathlib.Path,
+        default=DEFAULT_INSTALL_ROOT,
+        help="Target system install root (default: /opt/lse)",
+    )
+    parser.add_argument(
+        "--launcher",
+        type=pathlib.Path,
+        default=DEFAULT_LAUNCHER_PATH,
+        help="Target launcher path (default: /usr/bin/lse)",
+    )
+    parser.add_argument(
+        "--python",
+        default=DEFAULT_PYTHON_VERSION,
+        help=f"Python version for /opt/lse/.venv via uv (default: {DEFAULT_PYTHON_VERSION})",
+    )
     parser.add_argument(
         "--channel",
         choices=("latest", "release"),
@@ -676,34 +814,63 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--xrt-bundle",
         default=str(XRT_BUNDLE_DEFAULT),
-        help="Standalone XRT .tar path or URL (default: bundled tarball path)",
+        help="Standalone XRT .tar path or URL (default: v0.1.0 GitHub Release URL)",
     )
-    parser.add_argument("--recreate", action="store_true", help="Delete and recreate the venv from scratch")
-    parser.add_argument("--check-only", action="store_true", help="Run /dev/accel and host preflight checks only")
+    parser.add_argument("--recreate", action="store_true", help="Delete and recreate /opt/lse/.venv from scratch")
+    parser.add_argument("--force-xrt", action="store_true", help="Re-download and overwrite existing /opt/lse/.venv/xrt")
+    parser.add_argument("--no-npu", action="store_true", help="Skip NPU toolchain and XRT even if an AMD NPU is detected")
+    parser.add_argument("--check-only", action="store_true", help="Run host package, V4L2, NPU, and preflight checks only")
     parser.add_argument("--skip-test", action="store_true", help="Skip NPU verification tests")
-    parser.add_argument("--test-only", action="store_true", help="Only run NPU verification tests on existing venv")
+    parser.add_argument("--test-only", action="store_true", help="Only run NPU verification tests on existing install")
     return parser.parse_args()
 
 
 def main() -> None:
     args = parse_args()
-    venv_dir = args.venv.resolve()
+    repo_dir = pathlib.Path(__file__).resolve().parent
+    install_root = args.install_dir.resolve()
+    venv_dir = install_root / ".venv"
+    launcher_path = args.launcher
 
-    preflight = preflight_checks(test_only=args.test_only)
+    require_superuser(check_only=args.check_only)
+    preflight = preflight_checks(
+        test_only=args.test_only,
+        check_only=args.check_only,
+        python_version=args.python,
+    )
+    if args.no_npu and preflight.npu_available:
+        log("--no-npu set: skipping NPU toolchain and XRT installation.")
+        preflight.npu_available = False
+
     if args.check_only:
         log("Preflight checks passed (--check-only).")
         return
 
     if not args.test_only:
+        install_root.mkdir(parents=True, exist_ok=True)
+        if (venv_dir / "bin" / "python").exists() and not args.recreate:
+            log(f"Found existing installation at {install_root}; updating in place.")
         create_or_reuse_venv(venv_dir, preflight, recreate=args.recreate)
-        install_python_toolchain(venv_dir, preflight, channel=args.channel)
-        install_xrt_runtime(venv_dir, args.xrt_bundle)
-        write_env_integration(venv_dir, preflight)
+        install_python_toolchain(venv_dir, preflight, channel=args.channel, repo_dir=repo_dir)
+        if preflight.npu_available:
+            install_xrt_runtime(venv_dir, args.xrt_bundle, force=(args.recreate or args.force_xrt))
+            write_env_integration(venv_dir, preflight)
+        setup_system_rules(repo_dir, preflight)
+        install_launcher(install_root, venv_dir, launcher_path)
 
-    if not args.skip_test:
+    if not args.skip_test and preflight.npu_available:
         run_npu_tests(venv_dir)
+    elif not preflight.npu_available:
+        log("CPU/GPU-only mode: skipping NPU hardware smoke test.")
 
-    print(f'\nSetup complete! Activate in any shell with:\n  source "{venv_dir / "bin" / "activate"}"')
+    mode_txt = "NPU + GPU + CPU" if preflight.npu_available else "GPU + CPU (no NPU)"
+    print(
+        f"\nInstall complete ({mode_txt})!\n"
+        f"  Runtime:  {install_root}\n"
+        f"  Venv:     {venv_dir}\n"
+        f"  Launcher: {launcher_path}\n\n"
+        "Launch with:\n  lse"
+    )
 
 
 if __name__ == "__main__":

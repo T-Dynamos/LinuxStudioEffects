@@ -41,16 +41,21 @@ Reproduce with:
 
 ## Quickstart
 
-### 1. Setup `.ironenv`
+### 1. One-Line Install & Update (`/opt/lse/` + `/usr/bin/lse`)
 
-Requires Linux (`x86_64`, kernel `>= 6.14` with `amdxdna` `/dev/accel/accel*`) and Python 3.14.
+Requires Linux (`x86_64`, kernel `>= 6.14` with `amdxdna` `/dev/accel/accel*` for NPU acceleration), `git`, `python3`, `uv`, and `curl`. Run the same command anytime to **install or update**:
 
 ```bash
-python3 setup_ironenv.py
-source .ironenv/bin/activate
+curl -fsSL https://raw.githubusercontent.com/T-Dynamos/LinuxStudioEffects/main/install.sh | sudo bash
 ```
 
-By default, `setup_ironenv.py` downloads the standalone XRT runtime bundle (`ryzen-ai-xrt-npu1-linux-x86_64.tar` + `.sha256`) from the [`v0.1.0` GitHub Release](https://github.com/T-Dynamos/LinuxStudioEffects/releases/tag/v0.1.0). Pass `--xrt-bundle PATH_OR_URL` to use a local tarball or mirror.
+Or from a local checkout:
+
+```bash
+sudo python3 install.py
+```
+
+`install.py` provisions a private **Python 3.12** venv at `/opt/lse/.venv` (matching the `ubuntu-24.04` GitHub Actions XRT release build), installs NPU packages + `ryzen-ai-xrt-npu1-linux-x86_64.tar` only when an AMD NPU is detected (otherwise installs the CPU/GPU runtime cleanly), reuses any existing `/opt/lse/` venv and XRT bundle on updates, configures `v4l2loopback`/udev rules, and creates `/usr/bin/lse`. Pass `--xrt-bundle PATH_OR_URL` to use a local tarball or mirror.
 
 ### 2. Virtual Camera Setup (`v4l2loopback`)
 
@@ -60,15 +65,15 @@ Create a labeled virtual camera device (`LinuxStudioEffects Camera`) with non-ro
 ./cam_setup.sh
 ```
 
-### 3. Launch Studio TUI (`lse-ui`)
+### 3. Launch Studio TUI (`lse`)
 
 Streams your webcam to `v4l2loopback` with live multi-effect composition, backend/quality/resolution controls, and FPS/latency telemetry:
 
 ```bash
-lse-ui
-lse-ui --effects background_segmentation,automatic_framing --bg-mode blur --quality balanced
-lse-ui --effect eye_contact --device npu
-lse-ui --effect aesthetic_lut --lut classic_chrome
+lse
+lse --effects background_segmentation,automatic_framing --bg-mode blur --quality balanced
+lse --effect eye_contact --device npu
+lse --effect aesthetic_lut --lut classic_chrome
 ```
 
 **Keybindings:** `1`–`4` toggle effects · `m` mirror · `l` toggle log · `c` clear log · `q` quit
@@ -97,7 +102,7 @@ python3 scripts/npu_usage.py --watch --interval 0.5
 - [ ] **Creative Filters:** Stylized real-time filters (*Illustrated*, *Animated*, *Watercolor*)
 
 ### Linux Desktop & System Integration
-- [x] **Studio TUI (`lse` / `lse-ui`):** Interactive Textual studio panel with live streaming, scored multi-effect pipeline planning, and lag telemetry
+- [x] **Studio TUI (`lse`):** Interactive Textual studio panel with live streaming, scored multi-effect pipeline planning, and lag telemetry
 - [ ] Virtual webcam output (PipeWire / `v4l2loopback`) compatibility testing across OBS, Zoom, Google Meet, Teams, Discord
 - [ ] Desktop Quick Settings / system tray UI
 - [ ] Support for both built-in laptop webcams and external USB cameras

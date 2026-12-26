@@ -60,7 +60,7 @@ def _make_app_args(**overrides: object) -> argparse.Namespace:
 
 
 class TuiTests(unittest.TestCase):
-    """Tests for `lse` / `lse-ui` / `python -m linux_studio_effects` TUI and lag telemetry."""
+    """Tests for `lse` / `python -m linux_studio_effects` TUI and lag telemetry."""
 
     def test_cli_removed_and_tui_module_entrypoint(self) -> None:
         self.assertIsNone(importlib.util.find_spec("linux_studio_effects.cli"))
@@ -73,7 +73,7 @@ class TuiTests(unittest.TestCase):
             check=False,
         )
         self.assertEqual(proc.returncode, 0, msg=proc.stderr)
-        self.assertIn("lse-ui", proc.stdout)
+        self.assertIn("usage: lse", proc.stdout)
         self.assertIn("Textual interactive UI", proc.stdout)
 
     def test_camera_mode_scoring_prefers_1080p30_and_downgrades_cleanly(self) -> None:

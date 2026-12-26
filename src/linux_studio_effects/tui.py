@@ -1139,7 +1139,7 @@ class StudioEffectsApp(App[None]):
 
 def main(argv: list[str] | None = None) -> int:
     catalog = available_effect_backends()
-    parser = argparse.ArgumentParser(prog="lse-ui", description="Textual interactive UI for LinuxStudioEffects")
+    parser = argparse.ArgumentParser(prog="lse", description="Textual interactive UI for LinuxStudioEffects")
     parser.add_argument("--effect", choices=sorted(catalog), default="background_segmentation")
     parser.add_argument("--effects", default="", help="Comma-separated effects to compose into a scored graph pipeline")
     parser.add_argument("--device", choices=("auto", "cpu", "npu"), default="auto")

@@ -109,16 +109,6 @@ def _select_camera_mode(
     return best, chosen_fps
 
 
-_ROOTLESS_V4L2_HELP = (
-    "Rootless virtual camera requires either a pre-created v4l2loopback device or user access to "
-    "`/dev/v4l2loopback`. One-time setup:\n"
-    "  sudo modprobe v4l2loopback devices=1 card_label=\"LinuxStudioEffects Camera\" exclusive_caps=1\n"
-    "  echo 'KERNEL==\"v4l2loopback\", TAG+=\"uaccess\"' | sudo tee /etc/udev/rules.d/99-v4l2loopback.rules\n"
-    "  echo 'SUBSYSTEM==\"video4linux\", KERNEL==\"video*\", DRIVERS==\"v4l2loopback\", TAG+=\"uaccess\"' | sudo tee -a /etc/udev/rules.d/99-v4l2loopback.rules\n"
-    "  sudo udevadm control --reload-rules && sudo udevadm trigger /dev/v4l2loopback"
-)
-
-
 def _ensure_loopback_device(
     device: str,
     log_fn: Callable[[str], None] | None = None,
@@ -171,7 +161,7 @@ def _ensure_loopback_device(
     else:
         elevator = shutil.which("pkexec") or shutil.which("sudo")
         if elevator is None:
-            raise RuntimeError(_ROOTLESS_V4L2_HELP)
+            raise RuntimeError("Could not initialize v4l2loopback virtual camera automatically (no pkexec or sudo found).")
         if log_fn is not None:
             log_fn(f"[yellow]Initializing virtual camera ({target_hint}) via {pathlib.Path(elevator).name}...[/]")
         nr_opt = f" video_nr={video_nr}" if video_nr >= 0 else ""
@@ -185,7 +175,7 @@ def _ensure_loopback_device(
         )
         res = subprocess.run([elevator, "sh", "-c", setup_cmd], check=False)
         if res.returncode != 0:
-            raise RuntimeError(f"Virtual camera initialization failed ({res.returncode}).\n{_ROOTLESS_V4L2_HELP}")
+            raise RuntimeError(f"Automatic v4l2loopback virtual camera initialization failed (exit code {res.returncode}).")
         if video_nr >= 0:
             created_path = f"/dev/video{video_nr}"
 

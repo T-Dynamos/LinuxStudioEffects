@@ -668,6 +668,12 @@ class StudioEffectsApp(App[None]):
         self._eye_mode: str = str(getattr(args, "eye_mode", "standard"))
         self._eye_strength: float = float(getattr(args, "eye_strength", 0.72))
 
+        self._audio_enabled: bool = bool(getattr(args, "audio", False))
+        self._audio_enhance: bool = True
+        self._audio_strength: float = float(getattr(args, "audio_strength", 1.0))
+        self._audio_pipeline: Any = None
+        self._audio_effect: Any = None
+
         self._stop_event = threading.Event()
         self._stream_restart_event = threading.Event()
         self._pipeline: VideoPipeline | None = None
@@ -749,6 +755,20 @@ class StudioEffectsApp(App[None]):
                         yield Button("Eye -", id="eye_str_dec")
                         yield Static(f"{self._eye_strength:.2f}", id="eye_val", classes="val_badge")
                         yield Button("Eye +", id="eye_str_inc")
+                with VerticalScroll(classes="control_card"):
+                    yield Static("Audio Studio (GPU / RE-USE)", classes="section_title")
+                    with Horizontal(classes="btn_row"):
+                        yield Button(
+                            f"Virtual Mic: {'ON' if self._audio_enabled else 'OFF'}",
+                            id="audio_toggle",
+                            variant="primary" if self._audio_enabled else "default",
+                        )
+                        yield Checkbox("speech_enhance", id="audio_eff_speech_enhance", value=self._audio_enhance)
+                    with Horizontal(classes="btn_row"):
+                        yield Button("Enh -", id="audio_str_dec")
+                        yield Static(f"{self._audio_strength:.2f}", id="audio_str_val", classes="val_badge")
+                        yield Button("Enh +", id="audio_str_inc")
+                        yield Static("[dim]Audio: OFF[/]", id="audio_status_readout")
         yield RichLog(id="log_panel", markup=True, highlight=False)
         yield Footer()
 
@@ -853,6 +873,8 @@ class StudioEffectsApp(App[None]):
         if not getattr(self.args, "no_stream", False):
             self._show_loading_modal("Initializing & compiling pipeline...")
             self._run_stream_worker()
+            if self._audio_enabled:
+                self._start_audio_pipeline_worker()
 
     def _refresh_stats(self) -> None:
         if not self.is_running or self._stop_event.is_set() or self._controller is None:
@@ -892,6 +914,18 @@ class StudioEffectsApp(App[None]):
             f"[dim]Effect lag vs video:[/] [bold yellow]{lag_ms:.0f}ms[/] ([cyan]{lag_frames}f[/], ema={st['ema_lag_ms']:.0f}ms)  |  "
             f"[dim]Model:[/] [magenta]{m_txt}[/] ({updates_per_s:.1f} updates/s)"
         )
+        if self._audio_pipeline is not None:
+            try:
+                ast = self._audio_pipeline.snapshot_stats()
+                a_txt = (
+                    f"[green]● MIC LIVE[/] {ast['virtual_mic']} · "
+                    f"{ast['avg_process_ms']:.1f}ms/blk · blk={ast['blocks_processed']}"
+                    if ast.get("running")
+                    else "[dim]Audio: stopped[/]"
+                )
+                self._update_badge("audio_status_readout", a_txt)
+            except Exception:
+                pass
         banner.update(Text.from_markup(f"{line1}\n{line2}"))
 
     @work(thread=True, exclusive=True)
@@ -1117,6 +1151,12 @@ class StudioEffectsApp(App[None]):
         self._rebuild_effect()
 
     def on_checkbox_changed(self, event: Checkbox.Changed) -> None:
+        if event.checkbox.id == "audio_eff_speech_enhance":
+            self._audio_enhance = bool(event.value)
+            if self._audio_effect is not None:
+                self._audio_effect.enabled = self._audio_enhance
+            self._log(f"Audio speech_enhance -> {'ON' if self._audio_enhance else 'OFF'}")
+            return
         cid = event.checkbox.id or ""
         if not cid.startswith("eff_"):
             return
@@ -1226,6 +1266,16 @@ class StudioEffectsApp(App[None]):
             if self._controller and "eye_contact" in self._active_effects:
                 self._controller.update_params(mode=self._eye_mode, strength=self._eye_strength)
                 self._log(f"Eye Contact mode -> {self._eye_mode}")
+        elif bid == "audio_toggle":
+            self._toggle_audio_pipeline()
+            return
+        elif bid in ("audio_str_dec", "audio_str_inc"):
+            self._audio_strength = round(max(0.0, min(1.0, self._audio_strength + (-0.1 if bid == "audio_str_dec" else 0.1))), 2)
+            self._update_badge("audio_str_val", f"{self._audio_strength:.2f}")
+            if self._audio_effect is not None:
+                self._audio_effect.set_params(strength=self._audio_strength)
+            self._log(f"Audio strength -> {self._audio_strength:.2f}")
+            return
         elif bid.startswith("res_"):
             self._in_size = _parse_size(bid.removeprefix("res_"))
             self.args.in_size = self._in_size
@@ -1273,6 +1323,62 @@ class StudioEffectsApp(App[None]):
         chk = self.query_one(f"#eff_{name}", Checkbox)
         chk.value = not chk.value
 
+    def _toggle_audio_pipeline(self) -> None:
+        self._audio_enabled = not self._audio_enabled
+        btns = self.query("#audio_toggle")
+        if btns:
+            b = btns.first(Button)
+            b.label = f"Virtual Mic: {'ON' if self._audio_enabled else 'OFF'}"
+            b.variant = "primary" if self._audio_enabled else "default"
+        if self._audio_enabled:
+            self._update_badge("audio_status_readout", "[yellow]Starting Virtual Mic...[/]")
+            self._start_audio_pipeline_worker()
+        else:
+            self._stop_audio_pipeline()
+            self._update_badge("audio_status_readout", "[dim]Audio: OFF[/]")
+            self._log("Audio virtual mic stopped (default source restored).")
+
+    @work(thread=True, exclusive=True, group="audio")
+    def _start_audio_pipeline_worker(self) -> None:
+        try:
+            from .audio import PipeWireAudioPipeline, create_audio_effect
+
+            eff = create_audio_effect(
+                "speech_enhance",
+                device="gpu",
+                strength=self._audio_strength,
+                enabled=self._audio_enhance,
+            )
+            pipe = PipeWireAudioPipeline(effect=eff, sample_rate=48000, channels=1, block_size=480)
+            pipe.start()
+            if self._stop_event.is_set() or not self._audio_enabled:
+                pipe.stop()
+                return
+            self._audio_effect = eff
+            self._audio_pipeline = pipe
+            self.call_from_thread(self._log, "[green]Audio virtual mic active:[/] lse_virtual_mic (default source, GPU RE-USE)")
+        except Exception as exc:
+            self._audio_enabled = False
+            self.call_from_thread(self._log, f"[red]Audio error:[/] {exc}")
+            self.call_from_thread(self._update_badge, "audio_status_readout", f"[red]Audio error[/]")
+            btns = self.query("#audio_toggle")
+            if btns:
+                def _reset_btn() -> None:
+                    b = btns.first(Button)
+                    b.label = "Virtual Mic: OFF"
+                    b.variant = "default"
+                self.call_from_thread(_reset_btn)
+
+    def _stop_audio_pipeline(self) -> None:
+        pipe = self._audio_pipeline
+        self._audio_pipeline = None
+        self._audio_effect = None
+        if pipe is not None:
+            try:
+                pipe.stop()
+            except Exception:
+                pass
+
     def _cleanup_resources(self) -> None:
         with self._cleanup_lock:
             if self._cleaned_up:
@@ -1280,6 +1386,7 @@ class StudioEffectsApp(App[None]):
             self._cleaned_up = True
         self._stop_event.set()
         self._stream_restart_event.set()
+        self._stop_audio_pipeline()
         if self._stats_timer is not None:
             try:
                 self._stats_timer.stop()
@@ -1347,6 +1454,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--eye-mode", choices=_EYE_MODES, default="standard")
     parser.add_argument("--eye-strength", type=float, default=0.72)
     parser.add_argument("--cpu-composite", action="store_true")
+    parser.add_argument("--audio", action="store_true", help="Enable PipeWire virtual mic with GPU RE-USE speech enhancement")
+    parser.add_argument("--audio-strength", type=float, default=1.0, help="Audio speech enhancement wet/dry mix (0.0-1.0)")
     args = parser.parse_args(argv)
     StudioEffectsApp(args).run()
     return 0

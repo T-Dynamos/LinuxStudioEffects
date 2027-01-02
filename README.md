@@ -25,9 +25,22 @@ All compositing effects render through an offscreen Kivy FBO / GLSL shader pipel
 
 For NPU offload details, see [MODNet NPU Offload](src/linux_studio_effects/models/modnet/NPU_OFFLOAD.md).
 
-## Audio
+## Audio (GPU / ROCm HIP)
 
-LinuxStudioEffects focuses strictly on video/camera effects. For real-time microphone noise suppression, echo/reverb reduction, gating, compression, and other audio effects on Linux (PipeWire), use **[EasyEffects](https://github.com/wwmm/easyeffects)**.
+LinuxStudioEffects includes real-time AI speech enhancement powered by **[NVIDIA-NemotronLabs-RE-USE](https://huggingface.co/nvidia/NVIDIA-NemotronLabs-RE-USE)** (9.6M-param Mamba speech enhancement model, `OpenMDW-1.1`), running end-to-end on the **AMD Radeon GPU via ROCm HIP** (`src/linux_studio_effects/models/re_use/`).
+
+- **GPU-only backend (`speech_enhance`):** `available_audio_effect_backends()` exposes `{"speech_enhance": ("gpu",)}` only. On the AMD Radeon 780M (`gfx1103`), the NPU1 AIE2 prototype ran `ssm_scan` at `5.59 ms/dir` (`~2.8× RTF`, slower than real time), whereas ROCm HIP runs the same scan in **`0.188 ms/dir`** (`~30×` faster than NPU1). Full 30-block `RE-USE` achieves **`172.3 ms` per `320 ms` chunk (`RTF = 0.538×`, ~1.9× faster than real time)** at 8 kHz with **`cos_sim = 1.0000000`** parity vs. the pure-NumPy reference.
+- **PipeWire virtual microphone (`lse_virtual_mic`):** `VirtualMic(set_default=True)` creates `"LinuxStudioEffects Microphone"` via `pactl`, automatically sets it as the **default PipeWire input source** while active, and restores your previous default microphone and unloads the module on exit.
+- **Studio TUI controls:** Toggle the virtual mic with `Virtual Mic: ON/OFF`, enable/disable `speech_enhance`, and adjust wet/dry strength live (`Enh -` / `Enh +`) — or launch directly with `lse --audio`.
+- Requires `/opt/rocm/bin/hipcc` for auto-compiling `re_use_hip.cpp` into `~/.cache/linux_studio_effects/`. Weights (`36.8 MB` `model.safetensors`) are downloaded automatically via `huggingface_hub`.
+- For general-purpose audio FX (EQ, compression, limiter, gating), **[EasyEffects](https://github.com/wwmm/easyeffects)** pairs cleanly alongside the virtual mic.
+
+| Device (SSM scan, `B=81, L=16, C=256, S=16`) | Time / dir | vs NPU1 | Full 30-block `320 ms` chunk |
+| --- | --- | --- | --- |
+| **GPU — ROCm HIP (`gfx1103`, fp32)** | **`0.188 ms`** | **29.7× faster** | **`172.3 ms` (`RTF = 0.538×`)** |
+| CPU — native C++ (`-O3 -march=native -fopenmp`) | `2.90–4.04 ms` | ~1.5× faster | — |
+| NPU1 — AIE2 C++ (experimental prototype) | `5.59–6.02 ms` | 1.0× | `~2.65–2.80× RTF` (not real-time) |
+| CPU — NumPy reference | `33.25 ms` | 0.17× | `4,361.5 ms` (`RTF = 13.63×`) |
 
 ## Benchmarks
 
